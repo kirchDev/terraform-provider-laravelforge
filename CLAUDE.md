@@ -95,7 +95,7 @@ TF_CLI_CONFIG_FILE=/tmp/lf.tfrc tofu -chdir=path/to/example validate
 
 ## Release & publishing
 
-- **release-please** (`.github/workflows/release-please.yml`, `release-type: go`) owns versioning + CHANGELOG + the tag + GitHub release. It runs on `main` with a **GitHub App token** (minted from a Bitwarden-stored PEM).
+- **release-please** (`.github/workflows/release.yml`, `release-type: go`) owns versioning + CHANGELOG + the tag + GitHub release. It runs on `main` with a **GitHub App token** (minted from a Bitwarden-stored PEM).
 - When it cuts a release (`release_created == 'true'`), a second job in the **same workflow** runs **goreleaser**: builds the cross-platform archives, **GPG-signs** the checksums (key + passphrase fetched from **Bitwarden SM**, like the App PEM), and **appends** them to the release (`release.mode: append`). No separate tag-triggered workflow.
 - The registry consumes the per-platform zips + `SHA256SUMS` + detached `.sig` + `manifest.json` (protocol `6.0`, from `terraform-registry-manifest.json`).
 - Schemas/behaviour may still change; the consuming infra repo pins this provider **exactly**.
