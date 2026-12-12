@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,6 +35,9 @@ type Client struct {
 	httpClient *http.Client
 	endpoint   string
 	token      string
+
+	createLookupAttempts int
+	createLookupInterval time.Duration
 }
 
 // New constructs a Client. An empty endpoint falls back to DefaultEndpoint.
@@ -41,9 +46,11 @@ func New(endpoint, token string) *Client {
 		endpoint = DefaultEndpoint
 	}
 	return &Client{
-		httpClient: &http.Client{Timeout: 60 * time.Second},
-		endpoint:   strings.TrimRight(endpoint, "/"),
-		token:      token,
+		httpClient:           &http.Client{Timeout: 60 * time.Second},
+		endpoint:             strings.TrimRight(endpoint, "/"),
+		token:                token,
+		createLookupAttempts: 10,
+		createLookupInterval: 2 * time.Second,
 	}
 }
 
@@ -61,6 +68,15 @@ type resourceDoc struct {
 type collectionDoc struct {
 	Data []RawResource `json:"data"`
 }
+
+type pageDoc struct {
+	Data []RawResource `json:"data"`
+	Meta struct {
+		NextCursor *string `json:"next_cursor"`
+	} `json:"meta"`
+}
+
+const maxListPages = 100
 
 // Get fetches a single resource at path and, when attrs is non-nil, unmarshals
 // its JSON:API attributes into it. Returns the resource-level (string) id.
@@ -109,6 +125,195 @@ func (c *Client) Write(ctx context.Context, method, path string, body, attrs any
 		}
 	}
 	return doc.Data.ID, nil
+}
+
+// Create POSTs body as a FLAT JSON request to the collection at path and
+// returns the resource-level (string) id of the created resource, unmarshalling
+// its attributes into attrs when non-nil.
+//
+// Many Forge create endpoints are async and answer 202 Accepted with an empty
+// body (firewall rules, SSH keys, redirect rules, webhooks, database backups,
+// …), so the response carries no id. Create then finds the new resource by
+// listing the collection: it must be absent from a snapshot taken before the
+// POST and its attributes must match every scalar field sent in body that the
+// API echoes back. The list is retried for a short while, since the resource
+// may not be visible the instant the 202 returns.
+func (c *Client) Create(ctx context.Context, path string, body, attrs any) (string, error) {
+	existing, snapshotErr := c.listIDs(ctx, path)
+	if snapshotErr != nil {
+		existing = nil
+	}
+
+	id, err := c.Write(ctx, http.MethodPost, path, body, attrs)
+	if err != nil || id != "" {
+		return id, err
+	}
+
+	want, err := comparableFields(body)
+	if err != nil {
+		return "", err
+	}
+	if existing == nil && len(want) == 0 {
+		return "", fmt.Errorf("forge accepted POST %s without returning the created resource, and it cannot be told apart from existing ones (listing the collection before the create failed: %v)", path, snapshotErr)
+	}
+
+	for attempt := 0; attempt < c.createLookupAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(c.createLookupInterval):
+			}
+		}
+		created, found, err := c.findCreated(ctx, path, existing, want)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			continue
+		}
+		if attrs != nil && len(created.Attributes) > 0 {
+			if err := json.Unmarshal(created.Attributes, attrs); err != nil {
+				return created.ID, fmt.Errorf("decoding attributes for %s: %w", path, err)
+			}
+		}
+		return created.ID, nil
+	}
+	return "", fmt.Errorf("forge accepted POST %s without returning the created resource, and no new matching resource appeared in the collection; it may still be provisioning, so check Forge and import it if it exists", path)
+}
+
+// findCreated scans the collection at path for resources that are not in
+// existing (when known) and whose attributes match want, and returns the one
+// with the highest id.
+func (c *Client) findCreated(ctx context.Context, path string, existing map[string]bool, want map[string]string) (RawResource, bool, error) {
+	resources, err := c.listAll(ctx, path)
+	if err != nil {
+		return RawResource{}, false, err
+	}
+	var best RawResource
+	var bestID int64 = -1
+	for _, res := range resources {
+		if existing != nil && existing[res.ID] {
+			continue
+		}
+		if !attributesMatch(res.Attributes, want) {
+			continue
+		}
+		numericID, err := strconv.ParseInt(res.ID, 10, 64)
+		if err != nil {
+			continue
+		}
+		if numericID > bestID {
+			best, bestID = res, numericID
+		}
+	}
+	return best, bestID >= 0, nil
+}
+
+// listIDs returns the set of resource ids in the collection at path.
+func (c *Client) listIDs(ctx context.Context, path string) (map[string]bool, error) {
+	resources, err := c.listAll(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[string]bool, len(resources))
+	for _, res := range resources {
+		ids[res.ID] = true
+	}
+	return ids, nil
+}
+
+// listAll fetches every page of the cursor-paginated collection at path.
+func (c *Client) listAll(ctx context.Context, path string) ([]RawResource, error) {
+	var all []RawResource
+	cursor := ""
+	for page := 0; page < maxListPages; page++ {
+		pagePath := path
+		if cursor != "" {
+			separator := "?"
+			if strings.Contains(path, "?") {
+				separator = "&"
+			}
+			pagePath = path + separator + "page%5Bcursor%5D=" + url.QueryEscape(cursor)
+		}
+		var doc pageDoc
+		if err := c.do(ctx, http.MethodGet, pagePath, nil, &doc); err != nil {
+			return nil, err
+		}
+		all = append(all, doc.Data...)
+		if doc.Meta.NextCursor == nil || *doc.Meta.NextCursor == "" {
+			return all, nil
+		}
+		cursor = *doc.Meta.NextCursor
+	}
+	return all, nil
+}
+
+// comparableFields flattens the scalar fields of a create body into strings, so
+// they can be compared with the attributes the API returns.
+func comparableFields(body any) (map[string]string, error) {
+	fields := map[string]string{}
+	if body == nil {
+		return fields, nil
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := decodeObject(encoded)
+	if err != nil || decoded == nil {
+		return fields, nil
+	}
+	for key, value := range decoded {
+		if scalar, ok := scalarString(value); ok {
+			fields[key] = scalar
+		}
+	}
+	return fields, nil
+}
+
+// attributesMatch reports whether every field in want that the resource
+// exposes has the same value. Fields the API does not echo back (write-only
+// ones such as an SSH public key) are ignored.
+func attributesMatch(raw json.RawMessage, want map[string]string) bool {
+	attributes, err := decodeObject(raw)
+	if err != nil {
+		return false
+	}
+	for key, wanted := range want {
+		value, present := attributes[key]
+		if !present {
+			continue
+		}
+		got, ok := scalarString(value)
+		if !ok || got != wanted {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeObject(data []byte) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var object map[string]any
+	if err := decoder.Decode(&object); err != nil {
+		return nil, err
+	}
+	return object, nil
+}
+
+func scalarString(value any) (string, bool) {
+	switch typed := value.(type) {
+	case string:
+		return typed, true
+	case json.Number:
+		return typed.String(), true
+	case bool:
+		return strconv.FormatBool(typed), true
+	default:
+		return "", false
+	}
 }
 
 // Delete issues a DELETE against path.

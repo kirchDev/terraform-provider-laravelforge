@@ -232,7 +232,7 @@ func (r *sslCertificateResource) Create(ctx context.Context, req resource.Create
 		body["department"] = plan.Department.ValueString()
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge SSL certificate", err.Error())
 		return

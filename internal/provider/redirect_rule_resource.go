@@ -129,7 +129,7 @@ func (r *redirectRuleResource) Create(ctx context.Context, req resource.CreateRe
 		"type": plan.Type.ValueString(),
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge redirect rule", err.Error())
 		return

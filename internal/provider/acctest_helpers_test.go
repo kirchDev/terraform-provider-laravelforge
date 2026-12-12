@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,10 @@ type mockOpts struct {
 	// hit the same path and carry no id (e.g. site_horizon). The store is then
 	// keyed by request path instead of by a trailing id segment.
 	singleton bool
+	// asyncCreate makes a create answer 202 Accepted with an empty body, like
+	// the live API does for firewall rules, SSH keys and other async resources,
+	// so the provider has to find the new id by listing the collection.
+	asyncCreate bool
 }
 
 // mockForge is an in-memory stand-in for the Forge JSON:API — enough to drive a
@@ -120,11 +125,19 @@ func (m *mockForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		attrs["id"] = m.nextID
 		m.store[id] = attrs
+		if m.opts.asyncCreate {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		writeJSONAPI(w, http.StatusCreated, id, m.opts.typeName, m.readAttrs(attrs))
 
 	case http.MethodGet:
+		if lastNotNumeric != nil {
+			m.writeCollection(w)
+			return
+		}
 		attrs, ok := m.store[last]
-		if !ok || lastNotNumeric != nil {
+		if !ok {
 			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
 			return
 		}
@@ -149,6 +162,24 @@ func (m *mockForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, `{"message":"method not allowed"}`, http.StatusMethodNotAllowed)
 	}
+}
+
+// writeCollection returns every stored resource as a single JSON:API page.
+func (m *mockForge) writeCollection(w http.ResponseWriter) {
+	ids := make([]int, 0, len(m.store))
+	for key := range m.store {
+		if id, err := strconv.Atoi(key); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Ints(ids)
+	data := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		key := strconv.Itoa(id)
+		data = append(data, map[string]any{"id": key, "type": m.opts.typeName, "attributes": m.readAttrs(m.store[key])})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "links": map[string]any{}, "meta": map[string]any{"next_cursor": nil}})
 }
 
 // readAttrs returns a copy of attrs with any onRead quirk applied.

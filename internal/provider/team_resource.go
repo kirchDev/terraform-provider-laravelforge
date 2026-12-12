@@ -93,7 +93,7 @@ func (r *teamResource) Create(ctx context.Context, req resource.CreateRequest, r
 
 	body := map[string]any{"name": plan.Name.ValueString()}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge team", err.Error())
 		return

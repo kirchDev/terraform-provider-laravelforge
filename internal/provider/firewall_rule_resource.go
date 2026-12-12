@@ -136,7 +136,7 @@ func (r *firewallRuleResource) Create(ctx context.Context, req resource.CreateRe
 		body["ip_address"] = plan.IPAddress.ValueString()
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge firewall rule", err.Error())
 		return

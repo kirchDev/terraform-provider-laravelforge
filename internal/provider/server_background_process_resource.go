@@ -192,7 +192,7 @@ func (r *serverBackgroundProcessResource) Create(ctx context.Context, req resour
 		body["stopsignal"] = plan.StopSignal.ValueString()
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge background process", err.Error())
 		return

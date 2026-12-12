@@ -116,7 +116,7 @@ func (r *nginxTemplateResource) Create(ctx context.Context, req resource.CreateR
 		"content": plan.Content.ValueString(),
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge nginx template", err.Error())
 		return

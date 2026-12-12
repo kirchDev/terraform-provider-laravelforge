@@ -197,7 +197,7 @@ func (r *orgStorageProviderResource) Create(ctx context.Context, req resource.Cr
 		body["assume_role"] = plan.AssumeRole.ValueBool()
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.Create(ctx, r.basePath(&plan), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge storage provider", err.Error())
 		return
