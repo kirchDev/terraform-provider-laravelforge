@@ -29,10 +29,10 @@ The repo name format `NAMESPACE/terraform-provider-NAME` is **mandatory** for th
 
 Two layers coexist:
 
-- **Node meta layer** (from the `scaffold` template): pnpm + oxlint + oxfmt + husky + commitlint + release-please + CI/CodeQL/Dependabot + issue/PR templates. Gates config/docs (JSON/YAML/MD).
+- **Node meta layer** (from the `scaffold` template): pnpm + oxlint + oxfmt + husky + commitlint + bumpthis + CI/CodeQL/Dependabot + issue/PR templates. Gates config/docs (JSON/YAML/MD).
 - **Go provider**: `go.mod` (`terraform-plugin-framework`), `main.go`, `internal/client/` (generic JSON:API client: `Get`/`List`/`Write`/`Delete`/`NotFound`), and `internal/provider/` with **~57 resources + ~83 data sources** (141 files) covering essentially the full manageable surface of the org-scoped API (servers + PHP/network/logs; sites + env/deployments/commands/workers/rules/SSL/load-balancing/webhooks/integration-toggles; databases + users + backups; daemons, scheduled jobs, firewall rules, nginx templates, monitors, SSH keys; recipes, teams, roles & permissions, storage providers, server credentials, VPCs; read-only data sources for providers/regions/sizes, organizations, current user, …). Pure action endpoints (reboot/restart/deploy-trigger) are intentionally excluded.
 
-Verified: `go build ./...`, `go vet ./...`, `gofmt` clean, `tofu validate` green across all ~140 schemas, and **reads** against the live API. Tests: `internal/client/client_test.go` unit-tests the client transport (flat-body writes, JSON:API parse, `NotFound`/`APIError`) against an `httptest` mock, and `TF_ACC=1` acceptance tests (`*_resource_test.go` + `acctest_helpers_test.go`) drive the structure-representative resources through a full apply/refresh/import/destroy cycle against an in-memory Forge mock. Docs: 141 pages under `docs/`, rendered by `make docs` (tfplugindocs). Release plumbing is in place: `.goreleaser.yml`, `.github/workflows/release.yml`, release-please `go` type, `terraform-registry-manifest.json`.
+Verified: `go build ./...`, `go vet ./...`, `gofmt` clean, `tofu validate` green across all ~140 schemas, and **reads** against the live API. Tests: `internal/client/client_test.go` unit-tests the client transport (flat-body writes, JSON:API parse, `NotFound`/`APIError`) against an `httptest` mock, and `TF_ACC=1` acceptance tests (`*_resource_test.go` + `acctest_helpers_test.go`) drive the structure-representative resources through a full apply/refresh/import/destroy cycle against an in-memory Forge mock. Docs: 141 pages under `docs/`, rendered by `make docs` (tfplugindocs). Release plumbing is in place: `.goreleaser.yml`, `.github/workflows/release.yml`, bumpthis `go` type, `terraform-registry-manifest.json`.
 
 > [!IMPORTANT]
 > **Write paths (Create/Update/Delete) are not verified against the _live_ API** — Forge tokens scope by ability, not per-resource, so a write token would be broad and live tests would create real, sometimes costly, infra. They are verified offline instead: the client transport contract via `client_test.go`, and the per-resource CRUD glue (body fields, PUT vs PATCH, paths, the daemon/scheduled_job quirks, import) via `TF_ACC=1` acceptance tests against an in-memory mock, for the structure-representative resources. Only **scalar** attributes are mapped; nested object/array fields are not.
@@ -66,7 +66,7 @@ Go (via `GNUmakefile`; needs **Go ≥ 1.27** — `go.mod` sets `go 1.27.0`; `gol
 Node meta layer: `pnpm install` (wires husky hooks), `pnpm check` / `pnpm check:fix` (oxlint + oxfmt). CI (`.github/workflows/ci.yml`, on PRs to `main`) runs a **Go job** (build·vet·gofmt·test + `TF_ACC` mock acceptance tests, with OpenTofu installed) and a **Lint job** (oxlint + oxfmt).
 
 > [!NOTE]
-> Generated files are excluded from oxfmt via `.prettierignore` (`docs/` from tfplugindocs, `CHANGELOG.md` from release-please). Don't reformat them — the next generation undoes it.
+> Generated files are excluded from oxfmt via `.prettierignore` (`docs/` from tfplugindocs, `CHANGELOG.md` from bumpthis). Don't reformat them — the next generation undoes it.
 
 ### Manual smoke test (loads the binary in OpenTofu)
 
@@ -95,8 +95,8 @@ TF_CLI_CONFIG_FILE=/tmp/lf.tfrc tofu -chdir=path/to/example validate
 
 ## Release & publishing
 
-- **release-please** (`.github/workflows/release-please.yml`, `release-type: go`) owns versioning + CHANGELOG + the tag + GitHub release. It runs on `main` with a **GitHub App token** (minted from a Bitwarden-stored PEM).
-- When it cuts a release (`release_created == 'true'`), a second job in the **same workflow** runs **goreleaser**: builds the cross-platform archives, **GPG-signs** the checksums (key + passphrase fetched from **Bitwarden SM**, like the App PEM), and **appends** them to the release (`release.mode: append`). No separate tag-triggered workflow.
+- **bumpthis** (`.github/workflows/release.yml`, `release-type: go`) owns versioning + CHANGELOG + the tag + GitHub release. It runs on `main` with a **GitHub App token** (minted from a Bitwarden-stored PEM).
+- When it cuts a release (`release_created == 'true'`), a second job in the **same workflow** runs **goreleaser**: builds the cross-platform archives, **GPG-signs** the checksums (key + passphrase from the `release` environment, like the App key), and **appends** them to the release (`release.mode: append`). No separate tag-triggered workflow.
 - The registry consumes the per-platform zips + `SHA256SUMS` + detached `.sig` + `manifest.json` (protocol `6.0`, from `terraform-registry-manifest.json`).
 - Schemas/behaviour may still change; the consuming infra repo pins this provider **exactly**.
 
