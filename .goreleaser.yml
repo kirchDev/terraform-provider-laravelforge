@@ -2,8 +2,8 @@
 #
 # Builds and GPG-signs the provider artifacts for the OpenTofu / Terraform
 # registry. Invoked by .github/workflows/release.yml on a `v*` tag. The version
-# tag itself is cut by release-please (release.yml); this run appends the
-# signed binaries, checksums and manifest to the release release-please created
+# tag itself is cut by bumpthis (release.yml); this run appends the
+# signed binaries, checksums and manifest to the release bumpthis created
 # (see `release.mode` below). The registry needs, per tag:
 #   terraform-provider-laravelforge_<ver>_<os>_<arch>.zip   (one per platform)
 #   terraform-provider-laravelforge_<ver>_SHA256SUMS
@@ -62,7 +62,7 @@ signs:
       - '${artifact}'
 
 release:
-  # release-please already created the GitHub release for this tag; append the
+  # bumpthis already created the GitHub release for this tag; append the
   # signed artifacts to it rather than trying to create a second one.
   mode: append
   extra_files:
@@ -70,5 +70,5 @@ release:
       name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
 
 changelog:
-  # release-please owns the changelog (CHANGELOG.md); don't double-generate it.
+  # bumpthis owns the changelog (CHANGELOG.md); don't double-generate it.
   disable: true
