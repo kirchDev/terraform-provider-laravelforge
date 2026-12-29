@@ -2,9 +2,8 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"strconv"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -41,12 +40,12 @@ func (d *serverNetworkDataSource) Metadata(_ context.Context, req datasource.Met
 	resp.TypeName = req.ProviderTypeName + "_server_network"
 }
 
-func (d *serverNetworkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverNetworkDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Reads the private-network membership of a Laravel Forge server: the set of other server IDs it can reach.",
+		MarkdownDescription: "Reads the IDs of the other servers reachable through this Forge server's private network.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server whose network membership is read.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server whose network membership is read.", Required: true},
 			"servers": schema.SetAttribute{
 				MarkdownDescription: "Set of server IDs currently in this server's network.",
 				ElementType:         types.Int64Type,
@@ -54,6 +53,7 @@ func (d *serverNetworkDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverNetworkDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -75,38 +75,12 @@ func (d *serverNetworkDataSource) Read(ctx context.Context, req datasource.ReadR
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/network", data.Organization.ValueString(), data.ServerID.ValueInt64())
-	members, err := d.client.List(ctx, path)
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/network", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64())
+	members, err := readServerNetworkMembers(ctx, d.client, path)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge server network", err.Error())
 		return
 	}
-
-	ids := make([]int64, 0, len(members))
-	for _, raw := range members {
-		var a serverNetworkMemberAttributes
-		if len(raw.Attributes) > 0 {
-			if err := json.Unmarshal(raw.Attributes, &a); err != nil {
-				resp.Diagnostics.AddError("Unable to decode server network member", err.Error())
-				return
-			}
-		}
-		if a.ID == 0 {
-			if parsed, perr := strconv.ParseInt(raw.ID, 10, 64); perr == nil {
-				a.ID = parsed
-			}
-		}
-		if a.ID != 0 {
-			ids = append(ids, a.ID)
-		}
-	}
-
-	set, diags := serverNetworkIDsToSet(ids)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.Servers = set
-
+	data.Servers = members
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

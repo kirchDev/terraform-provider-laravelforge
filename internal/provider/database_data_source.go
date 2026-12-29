@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -39,19 +40,20 @@ func (d *databaseDataSource) Metadata(_ context.Context, req datasource.Metadata
 	resp.TypeName = req.ProviderTypeName + "_database"
 }
 
-func (d *databaseDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *databaseDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge database (schema) by ID on a server.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server the database belongs to.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the database.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the database belongs to.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the database.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Database (schema) name.", Computed: true},
 			"status":       schema.StringAttribute{MarkdownDescription: "Provisioning status.", Computed: true},
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last-update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *databaseDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -74,9 +76,9 @@ func (d *databaseDataSource) Read(ctx context.Context, req datasource.ReadReques
 	}
 
 	// Databases are read server-scoped (the resource's links.self), unlike sites.
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/database/schemas/%d", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/database/schemas/%d", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.ID.ValueInt64())
 	var a databaseAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge database", err.Error())
 		return
 	}

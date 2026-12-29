@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -47,11 +48,11 @@ func (d *organizationDataSource) Metadata(_ context.Context, req datasource.Meta
 	resp.TypeName = req.ProviderTypeName + "_organization"
 }
 
-func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *organizationDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge organization by slug.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Slug of the Forge organization to fetch.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Slug of the Forge organization to fetch.", Required: true},
 			"id":           schema.StringAttribute{MarkdownDescription: "Resource ID of the organization.", Computed: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Organization name.", Computed: true},
 			"slug":         schema.StringAttribute{MarkdownDescription: "Organization slug.", Computed: true},
@@ -59,6 +60,7 @@ func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *organizationDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -80,7 +82,7 @@ func (d *organizationDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s", data.Organization.ValueString())
+	path := fmt.Sprintf("/api/orgs/%s", url.PathEscape(data.Organization.ValueString()))
 	var a organizationAttributes
 	id, err := d.client.Get(ctx, path, &a)
 	if err != nil {

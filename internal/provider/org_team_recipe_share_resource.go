@@ -2,13 +2,9 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"strconv"
-	"strings"
+	"net/url"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -56,26 +52,29 @@ func (r *orgTeamRecipeShareResource) Metadata(_ context.Context, req resource.Me
 func (r *orgTeamRecipeShareResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Shares an existing recipe with a team in a Laravel Forge organization. " +
-			"This is a link between a team and a recipe; the recipe itself is managed elsewhere. " +
+			"Removing this share revokes access and leaves the recipe in Forge. Import with `organization/team_id/recipe_id`. " +
 			"There is no update endpoint, so changing any attribute recreates the share.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"team_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "Numeric ID of the team the recipe is shared with.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"recipe_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "Numeric ID of the recipe to share with the team.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"name":       schema.StringAttribute{MarkdownDescription: "Name of the shared recipe.", Computed: true},
-			"script":     schema.StringAttribute{MarkdownDescription: "Shell script executed by the recipe.", Computed: true},
+			"script":     schema.StringAttribute{MarkdownDescription: "Script executed by Forge. Its contents are stored in state.", Computed: true, Sensitive: true},
 			"user":       schema.StringAttribute{MarkdownDescription: "User the recipe runs as.", Computed: true},
 			"created_at": schema.StringAttribute{MarkdownDescription: "Recipe creation timestamp.", Computed: true},
 			"updated_at": schema.StringAttribute{MarkdownDescription: "Recipe last-update timestamp.", Computed: true},
@@ -96,27 +95,27 @@ func (r *orgTeamRecipeShareResource) Configure(_ context.Context, req resource.C
 }
 
 func (r *orgTeamRecipeShareResource) basePath(m *orgTeamRecipeShareResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/teams/%d/recipes", m.Organization.ValueString(), m.TeamID.ValueInt64())
+	return fmt.Sprintf("/api/orgs/%s/teams/%d/recipes", url.PathEscape(m.Organization.ValueString()), m.TeamID.ValueInt64())
 }
 
 func (r *orgTeamRecipeShareResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan orgTeamRecipeShareResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state orgTeamRecipeShareResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	body := map[string]any{"recipe_id": plan.RecipeID.ValueInt64()}
-	if _, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil); err != nil {
+	body := map[string]any{"recipe_id": state.RecipeID.ValueInt64()}
+	if _, err := r.client.Write(ctx, "POST", r.basePath(&state), body, nil); err != nil {
 		resp.Diagnostics.AddError("Unable to share Forge recipe with team", err.Error())
 		return
 	}
 
-	if err := r.readInto(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to read recipe share after create", err.Error())
-		return
+	readErr := waitForOrgTeamItem(ctx, r.client, func() error { return r.readInto(ctx, &state) })
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if readErr != nil {
+		resp.Diagnostics.AddError("Unable to read recipe share after create", readErr.Error())
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
 func (r *orgTeamRecipeShareResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -158,36 +157,26 @@ func (r *orgTeamRecipeShareResource) Delete(ctx context.Context, req resource.De
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.RecipeID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := deleteOrgTeamShare(ctx, r.client, r.basePath(&state), state.RecipeID.ValueInt64()); err != nil {
 		resp.Diagnostics.AddError("Unable to unshare Forge recipe", err.Error())
 	}
 }
 
 // ImportState accepts "organization/team_id/recipe_id".
 func (r *orgTeamRecipeShareResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/team_id/recipe_id\".")
-		return
-	}
-	teamID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	recipeID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "team_id and recipe_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("team_id"), teamID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("recipe_id"), recipeID)...)
+	importOrgIDs(ctx, req, resp, "team_id", "recipe_id")
 }
 
 // readInto lists the team's shared recipes and fills the computed fields from the
 // one matching RecipeID. There is no single-share GET, so membership is checked
 // against the index; a missing entry surfaces as a not-found error.
 func (r *orgTeamRecipeShareResource) readInto(ctx context.Context, m *orgTeamRecipeShareResourceModel) error {
-	a, err := findSharedRecipe(ctx, r.client, m.Organization.ValueString(), m.TeamID.ValueInt64(), m.RecipeID.ValueInt64())
+	share, err := readOrgTeamShare(ctx, r.client, m.Organization.ValueString(), m.TeamID.ValueInt64(), "recipes", m.RecipeID.ValueInt64())
 	if err != nil {
+		return err
+	}
+	var a recipeAttributes
+	if err := share.Decode(&a); err != nil {
 		return err
 	}
 	m.Name = types.StringValue(a.Name)
@@ -196,32 +185,4 @@ func (r *orgTeamRecipeShareResource) readInto(ctx context.Context, m *orgTeamRec
 	m.CreatedAt = types.StringValue(a.CreatedAt)
 	m.UpdatedAt = types.StringValue(a.UpdatedAt)
 	return nil
-}
-
-// findSharedRecipe scans the team's recipe index for recipeID. It returns the
-// recipe's attributes, or a not-found *client.APIError if the recipe is not
-// shared with the team (so callers can drop the resource from state).
-func findSharedRecipe(ctx context.Context, c *client.Client, org string, teamID, recipeID int64) (recipeAttributes, error) {
-	listPath := fmt.Sprintf("/api/orgs/%s/teams/%d/recipes", org, teamID)
-	items, err := c.List(ctx, listPath)
-	if err != nil {
-		return recipeAttributes{}, err
-	}
-	want := strconv.FormatInt(recipeID, 10)
-	for _, it := range items {
-		if it.ID != want {
-			continue
-		}
-		var a recipeAttributes
-		if err := json.Unmarshal(it.Attributes, &a); err != nil {
-			return recipeAttributes{}, fmt.Errorf("decoding recipe %s attributes: %w", it.ID, err)
-		}
-		return a, nil
-	}
-	return recipeAttributes{}, &client.APIError{
-		StatusCode: http.StatusNotFound,
-		Method:     "GET",
-		Path:       listPath,
-		Body:       fmt.Sprintf("recipe %d is not shared with team %d", recipeID, teamID),
-	}
 }

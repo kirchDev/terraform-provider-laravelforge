@@ -50,11 +50,11 @@ func (d *forgeRecipeDataSource) Metadata(_ context.Context, req datasource.Metad
 	resp.TypeName = req.ProviderTypeName + "_forge_recipe"
 }
 
-func (d *forgeRecipeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *forgeRecipeDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single first-party Forge-provided recipe from the global catalog by ID. Read-only; distinct from an organization's own recipes.",
 		Attributes: map[string]schema.Attribute{
-			"id":         schema.Int64Attribute{MarkdownDescription: "Numeric ID of the Forge recipe.", Required: true},
+			"id":         schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the Forge recipe.", Required: true},
 			"name":       schema.StringAttribute{MarkdownDescription: "Recipe name.", Computed: true},
 			"user":       schema.StringAttribute{MarkdownDescription: "User the recipe runs as.", Computed: true},
 			"info":       schema.StringAttribute{MarkdownDescription: "Recipe description / info.", Computed: true},
@@ -63,6 +63,7 @@ func (d *forgeRecipeDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"updated_at": schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *forgeRecipeDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -86,7 +87,7 @@ func (d *forgeRecipeDataSource) Read(ctx context.Context, req datasource.ReadReq
 
 	path := fmt.Sprintf("/api/forge-recipes/%d", data.ID.ValueInt64())
 	var a forgeRecipeAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge recipe", err.Error())
 		return
 	}

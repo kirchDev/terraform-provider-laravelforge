@@ -46,7 +46,7 @@ func (d *currentUserDataSource) Metadata(_ context.Context, req datasource.Metad
 	resp.TypeName = req.ProviderTypeName + "_current_user"
 }
 
-func (d *currentUserDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *currentUserDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the current authenticated Laravel Forge user (singleton).",
 		Attributes: map[string]schema.Attribute{
@@ -57,6 +57,7 @@ func (d *currentUserDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"updated_at": schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *currentUserDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

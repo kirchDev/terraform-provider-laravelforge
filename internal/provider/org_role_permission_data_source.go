@@ -2,8 +2,8 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -49,12 +49,12 @@ func (d *orgRolePermissionDataSource) Metadata(_ context.Context, req datasource
 	resp.TypeName = req.ProviderTypeName + "_org_role_permission"
 }
 
-func (d *orgRolePermissionDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgRolePermissionDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Lists the permissions attached to a given Laravel Forge organization role.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"role":         schema.Int64Attribute{MarkdownDescription: "Numeric ID of the role whose permissions to list.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"role":         schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the role whose permissions to list.", Required: true},
 			"permissions": schema.ListNestedAttribute{
 				MarkdownDescription: "Permissions attached to the role.",
 				Computed:            true,
@@ -67,6 +67,7 @@ func (d *orgRolePermissionDataSource) Schema(_ context.Context, _ datasource.Sch
 			},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgRolePermissionDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -88,7 +89,7 @@ func (d *orgRolePermissionDataSource) Read(ctx context.Context, req datasource.R
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/roles/%d/permissions", data.Organization.ValueString(), data.Role.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/roles/%d/permissions", url.PathEscape(data.Organization.ValueString()), data.Role.ValueInt64())
 	resources, err := d.client.List(ctx, path)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge role permissions", err.Error())
@@ -98,11 +99,9 @@ func (d *orgRolePermissionDataSource) Read(ctx context.Context, req datasource.R
 	data.Permissions = make([]orgRolePermissionModel, 0, len(resources))
 	for _, r := range resources {
 		var a orgRolePermissionAttributes
-		if len(r.Attributes) > 0 {
-			if err := json.Unmarshal(r.Attributes, &a); err != nil {
-				resp.Diagnostics.AddError("Unable to decode Forge role permission", err.Error())
-				return
-			}
+		if err := r.Decode(&a); err != nil {
+			resp.Diagnostics.AddError("Unable to decode Forge role permission", err.Error())
+			return
 		}
 		data.Permissions = append(data.Permissions, orgRolePermissionModel{
 			ID:   types.StringValue(r.ID),

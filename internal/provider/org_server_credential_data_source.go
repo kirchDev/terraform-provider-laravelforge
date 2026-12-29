@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -19,11 +20,7 @@ var (
 // NewOrgServerCredentialDataSource returns a new
 // laravelforge_org_server_credential data source.
 //
-// Reads a single org-scoped server credential by ID
-// (`/api/orgs/{org}/server-credentials/{id}`). This is the read-side companion
-// to the laravelforge_org_server_credential resource (which manages the
-// team-share linkage). The credential object itself is read-only at the org
-// scope. Reuses orgServerCredentialAttributes from the resource.
+// Use org_team_server_credential_share to check the credential's team access.
 func NewOrgServerCredentialDataSource() datasource.DataSource {
 	return &orgServerCredentialDataSource{}
 }
@@ -46,12 +43,12 @@ func (d *orgServerCredentialDataSource) Metadata(_ context.Context, req datasour
 	resp.TypeName = req.ProviderTypeName + "_org_server_credential"
 }
 
-func (d *orgServerCredentialDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgServerCredentialDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge org-scoped server credential by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization":   schema.StringAttribute{MarkdownDescription: "Slug of the Forge organization that owns the credential.", Required: true},
-			"id":             schema.Int64Attribute{MarkdownDescription: "Numeric ID of the credential.", Required: true},
+			"organization":   schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Slug of the Forge organization that owns the credential.", Required: true},
+			"id":             schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the credential.", Required: true},
 			"name":           schema.StringAttribute{MarkdownDescription: "Credential name.", Computed: true},
 			"cloud_provider": schema.StringAttribute{MarkdownDescription: "Provider the credential authenticates against, e.g. `Hetzner Cloud` (Forge API `provider`; renamed because `provider` is reserved in HCL).", Computed: true},
 			"in_use":         schema.BoolAttribute{MarkdownDescription: "Whether the credential is currently in use by a server.", Computed: true},
@@ -59,6 +56,7 @@ func (d *orgServerCredentialDataSource) Schema(_ context.Context, _ datasource.S
 			"updated_at":     schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgServerCredentialDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -81,9 +79,9 @@ func (d *orgServerCredentialDataSource) Read(ctx context.Context, req datasource
 	}
 
 	// Single-credential reads are org-level (the resource's links.self).
-	path := fmt.Sprintf("/api/orgs/%s/server-credentials/%d", data.Organization.ValueString(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/server-credentials/%d", url.PathEscape(data.Organization.ValueString()), data.ID.ValueInt64())
 	var a orgServerCredentialAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge server credential", err.Error())
 		return
 	}

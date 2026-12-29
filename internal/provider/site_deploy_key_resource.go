@@ -3,10 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -55,16 +52,19 @@ func (r *siteDeployKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 		MarkdownDescription: "Manages the deploy key for a Laravel Forge site. Singleton per site: one deploy key per site, created on POST and removed on DELETE. There is no update — any change recreates it.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server that owns the site.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the site the deploy key belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -91,7 +91,7 @@ func (r *siteDeployKeyResource) Configure(_ context.Context, req resource.Config
 }
 
 func (r *siteDeployKeyResource) path(m *siteDeployKeyModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/deploy-key", m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+	return siteWritePath(m.Organization, m.ServerID, m.SiteID) + "/deploy-key"
 }
 
 func (r *siteDeployKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -108,7 +108,13 @@ func (r *siteDeployKeyResource) Create(ctx context.Context, req resource.CreateR
 		resp.Diagnostics.AddError("Unable to create Forge site deploy key", err.Error())
 		return
 	}
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := r.client.WaitFor(ctx, func() (bool, error) {
+		err := r.readInto(ctx, &plan)
+		if client.NotFound(err) {
+			return false, nil
+		}
+		return plan.Key.ValueString() != "", err
+	}); err != nil {
 		resp.Diagnostics.AddError("Unable to read deploy key after create", err.Error())
 		return
 	}
@@ -128,6 +134,10 @@ func (r *siteDeployKeyResource) Read(ctx context.Context, req resource.ReadReque
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read Forge site deploy key", err.Error())
+		return
+	}
+	if state.Key.IsNull() {
+		resp.State.RemoveResource(ctx)
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -161,20 +171,7 @@ func (r *siteDeployKeyResource) Delete(ctx context.Context, req resource.DeleteR
 
 // ImportState accepts "organization/server_id/site_id".
 func (r *siteDeployKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and site_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "site_id")
 }
 
 // readInto GETs the site's deploy key and fills the computed "key" field.

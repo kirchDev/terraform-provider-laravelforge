@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -57,12 +58,12 @@ func (d *providerSizeDataSource) Metadata(_ context.Context, req datasource.Meta
 	resp.TypeName = req.ProviderTypeName + "_provider_size"
 }
 
-func (d *providerSizeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *providerSizeDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge provider size (server plan) by ID. Sizes are scoped to a server provider (e.g. DigitalOcean, AWS), not to an organization.",
 		Attributes: map[string]schema.Attribute{
-			"provider_id":  schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server provider that offers the size (Forge API `provider` path segment; `provider` is reserved in HCL).", Required: true},
-			"id":           schema.StringAttribute{MarkdownDescription: "Forge ID of the provider size.", Required: true},
+			"provider_id":  schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server provider that offers the size (Forge API `provider` path segment; `provider` is reserved in HCL).", Required: true},
+			"id":           schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Forge ID of the provider size.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Human-readable name of the size.", Computed: true},
 			"code":         schema.StringAttribute{MarkdownDescription: "Code identifier from the provider.", Computed: true},
 			"series":       schema.StringAttribute{MarkdownDescription: "Series type of the size.", Computed: true},
@@ -74,6 +75,7 @@ func (d *providerSizeDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"disk":         schema.Int64Attribute{MarkdownDescription: "Amount of disk space in MB.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *providerSizeDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -97,9 +99,9 @@ func (d *providerSizeDataSource) Read(ctx context.Context, req datasource.ReadRe
 
 	// Provider sizes are provider-scoped (the resource's links.self), not
 	// org-scoped: /api/providers/{provider}/sizes/{providerSize}.
-	path := fmt.Sprintf("/api/providers/%d/sizes/%s", data.ProviderID.ValueInt64(), data.ID.ValueString())
+	path := fmt.Sprintf("/api/providers/%d/sizes/%s", data.ProviderID.ValueInt64(), url.PathEscape(data.ID.ValueString()))
 	var a providerSizeAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readStringItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge provider size", err.Error())
 		return
 	}

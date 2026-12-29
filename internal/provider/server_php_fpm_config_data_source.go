@@ -36,16 +36,17 @@ func (d *serverPHPFpmConfigDataSource) Metadata(_ context.Context, req datasourc
 	resp.TypeName = req.ProviderTypeName + "_server_php_fpm_config"
 }
 
-func (d *serverPHPFpmConfigDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverPHPFpmConfigDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the php-fpm configuration for a given PHP version on a Laravel Forge server.",
 		Attributes: map[string]schema.Attribute{
-			"organization":  schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":     schema.Int64Attribute{MarkdownDescription: "ID of the server the PHP version belongs to.", Required: true},
-			"php_version":   schema.StringAttribute{MarkdownDescription: "PHP version key whose php-fpm configuration is fetched (e.g. `php82`).", Required: true},
-			"configuration": schema.StringAttribute{MarkdownDescription: "The php-fpm configuration content.", Computed: true},
+			"organization":  schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":     schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the PHP version belongs to.", Required: true},
+			"php_version":   schema.StringAttribute{MarkdownDescription: "Installation ID, Forge key such as `php86` or dotted PHP release such as `8.6`.", Required: true},
+			"configuration": schema.StringAttribute{Sensitive: true, MarkdownDescription: "The php-fpm configuration content.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverPHPFpmConfigDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -67,15 +68,18 @@ func (d *serverPHPFpmConfigDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/php/versions/%s/configs/fpm",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.PHPVersion.ValueString())
-	var a serverPHPFpmConfigAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	endpoint, err := serverPHPFPMPath(ctx, d.client, data.Organization.ValueString(), data.ServerID.ValueInt64(), data.PHPVersion.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to resolve PHP installation", err.Error())
+		return
+	}
+	actual, err := readServerPHPConfiguration(ctx, d.client, endpoint, types.StringNull())
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge php-fpm configuration", err.Error())
 		return
 	}
 
-	data.Configuration = types.StringValue(a.Configuration)
+	data.Configuration = actual
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

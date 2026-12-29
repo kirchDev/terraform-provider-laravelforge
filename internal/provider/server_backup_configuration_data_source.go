@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -37,6 +38,9 @@ type serverBackupConfigurationDataSourceModel struct {
 	ID                  types.Int64  `tfsdk:"id"`
 	Name                types.String `tfsdk:"name"`
 	StorageProviderID   types.Int64  `tfsdk:"storage_provider_id"`
+	DatabaseIDs         types.List   `tfsdk:"database_ids"`
+	IncludeNewDatabases types.Bool   `tfsdk:"include_new_databases"`
+	Frequency           types.String `tfsdk:"frequency"`
 	CloudProvider       types.String `tfsdk:"cloud_provider"`
 	Bucket              types.String `tfsdk:"bucket"`
 	Directory           types.String `tfsdk:"directory"`
@@ -55,29 +59,33 @@ func (d *serverBackupConfigurationDataSource) Metadata(_ context.Context, req da
 	resp.TypeName = req.ProviderTypeName + "_server_backup_configuration"
 }
 
-func (d *serverBackupConfigurationDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverBackupConfigurationDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single database backup configuration by ID on a Laravel Forge server.",
 		Attributes: map[string]schema.Attribute{
-			"organization":         schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":            schema.Int64Attribute{MarkdownDescription: "ID of the server the backup configuration belongs to.", Required: true},
-			"id":                   schema.Int64Attribute{MarkdownDescription: "Numeric ID of the backup configuration.", Required: true},
-			"name":                 schema.StringAttribute{MarkdownDescription: "Name of the backup configuration.", Computed: true},
-			"storage_provider_id":  schema.Int64Attribute{MarkdownDescription: "ID of the storage provider (credential) the backups are written to.", Computed: true},
-			"cloud_provider":       schema.StringAttribute{MarkdownDescription: "Underlying storage provider (Forge API `provider`; renamed because `provider` is reserved in HCL).", Computed: true},
-			"bucket":               schema.StringAttribute{MarkdownDescription: "Storage bucket the backups are written to.", Computed: true},
-			"directory":            schema.StringAttribute{MarkdownDescription: "Directory within the bucket.", Computed: true},
-			"schedule":             schema.StringAttribute{MarkdownDescription: "Resolved cron schedule.", Computed: true},
-			"displayable_schedule": schema.StringAttribute{MarkdownDescription: "Human-readable schedule.", Computed: true},
-			"next_run_time":        schema.StringAttribute{MarkdownDescription: "Timestamp of the next scheduled run.", Computed: true},
-			"status":               schema.StringAttribute{MarkdownDescription: "Provisioning status.", Computed: true},
-			"day_of_week":          schema.Int64Attribute{MarkdownDescription: "Day of week the backup runs (`0`-`6`), if weekly.", Computed: true},
-			"time":                 schema.StringAttribute{MarkdownDescription: "Time of day the backup runs (e.g. `03:00`).", Computed: true},
-			"cron_schedule":        schema.StringAttribute{MarkdownDescription: "Custom cron schedule, if `frequency` is `custom`.", Computed: true},
-			"retention":            schema.Int64Attribute{MarkdownDescription: "Number of backups to retain.", Computed: true},
-			"notify_email":         schema.StringAttribute{MarkdownDescription: "Email address notified on backup events.", Computed: true},
+			"organization":          schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":             schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the backup configuration belongs to.", Required: true},
+			"id":                    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the backup configuration.", Required: true},
+			"name":                  schema.StringAttribute{MarkdownDescription: "Name of the backup configuration.", Computed: true},
+			"storage_provider_id":   schema.Int64Attribute{MarkdownDescription: "ID of the storage provider (credential) the backups are written to.", Computed: true},
+			"cloud_provider":        schema.StringAttribute{MarkdownDescription: "Storage provider reported by Forge. HCL reserves the original field name `provider`.", Computed: true},
+			"bucket":                schema.StringAttribute{MarkdownDescription: "Storage bucket the backups are written to.", Computed: true},
+			"directory":             schema.StringAttribute{MarkdownDescription: "Directory within the bucket.", Computed: true},
+			"database_ids":          schema.ListAttribute{MarkdownDescription: "Database IDs currently included in this backup.", ElementType: types.Int64Type, Computed: true},
+			"include_new_databases": schema.BoolAttribute{MarkdownDescription: "Whether Forge adds new databases to the backup automatically.", Computed: true},
+			"frequency":             schema.StringAttribute{MarkdownDescription: "Backup frequency when it can be determined from the schedule.", Computed: true},
+			"schedule":              schema.StringAttribute{MarkdownDescription: "Schedule reported by Forge.", Computed: true},
+			"displayable_schedule":  schema.StringAttribute{MarkdownDescription: "Human-readable schedule.", Computed: true},
+			"next_run_time":         schema.StringAttribute{MarkdownDescription: "Timestamp of the next scheduled run.", Computed: true},
+			"status":                schema.StringAttribute{MarkdownDescription: "Provisioning status.", Computed: true},
+			"day_of_week":           schema.Int64Attribute{MarkdownDescription: "Day of week the backup runs (`0`-`6`), if weekly.", Computed: true},
+			"time":                  schema.StringAttribute{MarkdownDescription: "Local time of day for daily or weekly backups, in `HH:MM` format.", Computed: true},
+			"cron_schedule":         schema.StringAttribute{MarkdownDescription: "Custom cron schedule, if `frequency` is `custom`.", Computed: true},
+			"retention":             schema.Int64Attribute{MarkdownDescription: "Number of backups to retain.", Computed: true},
+			"notify_email":          schema.StringAttribute{MarkdownDescription: "Email address notified on backup events.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverBackupConfigurationDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -99,14 +107,29 @@ func (d *serverBackupConfigurationDataSource) Read(ctx context.Context, req data
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/database/backups/%d", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/database/backups/%d", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.ID.ValueInt64())
 	var a serverBackupConfigurationAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge backup configuration", err.Error())
 		return
 	}
 
 	data.Name = types.StringValue(a.Name)
+	ids, err := a.databaseIDs()
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to read database IDs", err.Error())
+		return
+	}
+	list, diags := types.ListValueFrom(ctx, types.Int64Type, ids)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	data.DatabaseIDs = list
+	data.IncludeNewDatabases = types.BoolPointerValue(a.IncludeNewDatabases)
+	if f := a.frequency(); f != "" {
+		data.Frequency = types.StringValue(f)
+	}
 	data.StorageProviderID = types.Int64PointerValue(a.StorageProviderID)
 	data.CloudProvider = types.StringValue(a.Provider)
 	data.Bucket = types.StringPointerValue(a.Bucket)
@@ -116,7 +139,7 @@ func (d *serverBackupConfigurationDataSource) Read(ctx context.Context, req data
 	data.NextRunTime = types.StringValue(a.NextRunTime)
 	data.Status = types.StringValue(a.Status)
 	data.DayOfWeek = types.Int64PointerValue(a.DayOfWeek)
-	data.Time = types.StringPointerValue(a.Time)
+	data.Time = a.backupTime()
 	data.CronSchedule = types.StringPointerValue(a.CronSchedule)
 	data.Retention = types.Int64Value(a.Retention)
 	data.NotifyEmail = types.StringPointerValue(a.NotifyEmail)

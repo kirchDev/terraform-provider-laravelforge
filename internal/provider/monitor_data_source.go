@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -26,7 +27,7 @@ type monitorDataSource struct {
 }
 
 // monitorAttributes mirrors the JSON:API "attributes" of a monitor resource.
-// threshold is `number` in the OpenAPI spec (percentage value); minutes is a
+// threshold is `number` in the OpenAPI spec. minutes is a
 // nullable integer; state_changed_at is a nullable timestamp.
 type monitorAttributes struct {
 	Type           string  `json:"type"`
@@ -61,16 +62,16 @@ func (d *monitorDataSource) Metadata(_ context.Context, req datasource.MetadataR
 	resp.TypeName = req.ProviderTypeName + "_monitor"
 }
 
-func (d *monitorDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *monitorDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge server monitor by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization":     schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":        schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the monitor belongs to.", Required: true},
-			"id":               schema.Int64Attribute{MarkdownDescription: "Numeric ID of the monitor.", Required: true},
+			"organization":     schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":        schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the monitor belongs to.", Required: true},
+			"id":               schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the monitor.", Required: true},
 			"type":             schema.StringAttribute{MarkdownDescription: "Metric type (`cpu_load`, `disk`, `free_memory`, or `used_memory`).", Computed: true},
 			"operator":         schema.StringAttribute{MarkdownDescription: "Comparison operator against the threshold (`gte` or `lte`).", Computed: true},
-			"threshold":        schema.Float64Attribute{MarkdownDescription: "Percentage threshold to alert on once breached.", Computed: true},
+			"threshold":        schema.Float64Attribute{MarkdownDescription: "Numeric alert threshold for the selected metric.", Computed: true},
 			"minutes":          schema.Int64Attribute{MarkdownDescription: "Frequency in minutes to evaluate the monitor.", Computed: true},
 			"notify":           schema.StringAttribute{MarkdownDescription: "Email address notified when the monitor is in an alert state.", Computed: true},
 			"status":           schema.StringAttribute{MarkdownDescription: "Installation status of the monitor (e.g. `installed`).", Computed: true},
@@ -80,6 +81,7 @@ func (d *monitorDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"updated_at":       schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *monitorDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -103,9 +105,9 @@ func (d *monitorDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	// Single-monitor reads are server-scoped (the resource's links.self), unlike
 	// sites which read at the org level.
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/monitors/%d", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/monitors/%d", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.ID.ValueInt64())
 	var a monitorAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge monitor", err.Error())
 		return
 	}

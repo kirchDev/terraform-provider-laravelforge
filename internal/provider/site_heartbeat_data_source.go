@@ -6,7 +6,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/kirchDev/terraform-provider-laravelforge/internal/client"
 )
@@ -25,39 +24,27 @@ type siteHeartbeatDataSource struct {
 	client *client.Client
 }
 
-type siteHeartbeatDataSourceModel struct {
-	Organization    types.String `tfsdk:"organization"`
-	ServerID        types.Int64  `tfsdk:"server_id"`
-	SiteID          types.Int64  `tfsdk:"site_id"`
-	ID              types.Int64  `tfsdk:"id"`
-	Name            types.String `tfsdk:"name"`
-	Status          types.String `tfsdk:"status"`
-	GracePeriod     types.Int64  `tfsdk:"grace_period"`
-	Frequency       types.Int64  `tfsdk:"frequency"`
-	CustomFrequency types.String `tfsdk:"custom_frequency"`
-	PingURL         types.String `tfsdk:"ping_url"`
-}
-
 func (d *siteHeartbeatDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_site_heartbeat"
 }
 
-func (d *siteHeartbeatDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteHeartbeatDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single heartbeat monitor on a Laravel Forge site by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization":     schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":        schema.Int64Attribute{MarkdownDescription: "ID of the server that owns the site.", Required: true},
-			"site_id":          schema.Int64Attribute{MarkdownDescription: "ID of the site the heartbeat belongs to.", Required: true},
-			"id":               schema.Int64Attribute{MarkdownDescription: "Numeric ID of the heartbeat.", Required: true},
+			"organization":     schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":        schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server that owns the site.", Required: true},
+			"site_id":          schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the site the heartbeat belongs to.", Required: true},
+			"id":               schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the heartbeat.", Required: true},
 			"name":             schema.StringAttribute{MarkdownDescription: "The name of the heartbeat.", Computed: true},
 			"grace_period":     schema.Int64Attribute{MarkdownDescription: "The duration (in minutes) after which a heartbeat is considered missing.", Computed: true},
 			"frequency":        schema.Int64Attribute{MarkdownDescription: "The interval (in minutes) at which the client is expected to send a ping.", Computed: true},
 			"custom_frequency": schema.StringAttribute{MarkdownDescription: "A cron expression representing the custom frequency, used when `frequency` is -1.", Computed: true},
 			"status":           schema.StringAttribute{MarkdownDescription: "Current heartbeat status (`pending`, `beating`, or `missing`).", Computed: true},
-			"ping_url":         schema.StringAttribute{MarkdownDescription: "The URL the client pings to report a heartbeat.", Computed: true},
+			"ping_url":         schema.StringAttribute{MarkdownDescription: "Private URL used to report a heartbeat. Protect access to the state file.", Sensitive: true, Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteHeartbeatDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -73,25 +60,15 @@ func (d *siteHeartbeatDataSource) Configure(_ context.Context, req datasource.Co
 }
 
 func (d *siteHeartbeatDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
-	var data siteHeartbeatDataSourceModel
+	var data siteHeartbeatResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/heartbeats/%d", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.ID.ValueInt64())
-	var a siteHeartbeatAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := data.read(ctx, d.client); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge heartbeat", err.Error())
 		return
 	}
-
-	data.Name = types.StringValue(a.Name)
-	data.Status = types.StringPointerValue(a.Status)
-	data.GracePeriod = types.Int64Value(a.GracePeriod)
-	data.Frequency = types.Int64Value(a.Frequency)
-	data.CustomFrequency = types.StringPointerValue(a.CustomFrequency)
-	data.PingURL = types.StringPointerValue(a.PingURL)
-
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

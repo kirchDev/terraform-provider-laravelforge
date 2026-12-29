@@ -2,12 +2,9 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
+	"net/url"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -67,7 +64,7 @@ type orgTeamServerShareAttributes struct {
 	Revoked          bool    `json:"revoked"`
 	CreatedAt        string  `json:"created_at"`
 	UpdatedAt        string  `json:"updated_at"`
-	ConnectionStatus string  `json:"connection_status"`
+	ConnectionStatus *string `json:"connection_status"`
 	Timezone         string  `json:"timezone"`
 	LocalPublicKey   *string `json:"local_public_key"`
 	IsReady          bool    `json:"is_ready"`
@@ -88,6 +85,22 @@ type orgTeamServerShareModel struct {
 	PHPVersion       types.String `tfsdk:"php_version"`
 	IsReady          types.Bool   `tfsdk:"is_ready"`
 	CreatedAt        types.String `tfsdk:"created_at"`
+	CredentialID     types.Int64  `tfsdk:"credential_id"`
+	UbuntuVersion    types.String `tfsdk:"ubuntu_version"`
+	SSHPort          types.Int64  `tfsdk:"ssh_port"`
+	Identifier       types.String `tfsdk:"identifier"`
+	PHPCLIVersion    types.String `tfsdk:"php_cli_version"`
+	OpcacheStatus    types.String `tfsdk:"opcache_status"`
+	DatabaseType     types.String `tfsdk:"database_type"`
+	DBStatus         types.String `tfsdk:"db_status"`
+	RedisStatus      types.String `tfsdk:"redis_status"`
+	Revoked          types.Bool   `tfsdk:"revoked"`
+	UpdatedAt        types.String `tfsdk:"updated_at"`
+	ConnectionStatus types.String `tfsdk:"connection_status"`
+	Timezone         types.String `tfsdk:"timezone"`
+	LocalPublicKey   types.String `tfsdk:"local_public_key"`
+	TagIDs           types.Set    `tfsdk:"tag_ids"`
+	PHPVersionIDs    types.Set    `tfsdk:"php_version_ids"`
 }
 
 func (r *orgTeamServerShareResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -96,19 +109,22 @@ func (r *orgTeamServerShareResource) Metadata(_ context.Context, req resource.Me
 
 func (r *orgTeamServerShareResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Shares an existing Laravel Forge server with a team. This is a link between a team and a server; there is no update path, so any change re-creates the share.",
+		MarkdownDescription: "Shares a server with a Forge team. Destroying the share revokes access and leaves the server in Forge. Import with `organization/team_id/server_id`.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"team_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the team to share the server with.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server to share with the team.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -124,6 +140,22 @@ func (r *orgTeamServerShareResource) Schema(_ context.Context, _ resource.Schema
 			"php_version":        schema.StringAttribute{MarkdownDescription: "Installed PHP version.", Computed: true},
 			"is_ready":           schema.BoolAttribute{MarkdownDescription: "Whether the server has finished provisioning.", Computed: true},
 			"created_at":         schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
+			"credential_id":      schema.Int64Attribute{MarkdownDescription: "ID of the provisioning credential.", Computed: true},
+			"ubuntu_version":     schema.StringAttribute{MarkdownDescription: "Installed Ubuntu version.", Computed: true},
+			"ssh_port":           schema.Int64Attribute{MarkdownDescription: "SSH port.", Computed: true},
+			"identifier":         schema.StringAttribute{MarkdownDescription: "Cloud provider server identifier.", Computed: true},
+			"php_cli_version":    schema.StringAttribute{MarkdownDescription: "PHP version used by the command line.", Computed: true},
+			"opcache_status":     schema.StringAttribute{MarkdownDescription: "Current OPcache status.", Computed: true},
+			"database_type":      schema.StringAttribute{MarkdownDescription: "Database engine.", Computed: true},
+			"db_status":          schema.StringAttribute{MarkdownDescription: "Database service status.", Computed: true},
+			"redis_status":       schema.StringAttribute{MarkdownDescription: "Redis service status.", Computed: true},
+			"revoked":            schema.BoolAttribute{MarkdownDescription: "Whether Forge access has been revoked.", Computed: true},
+			"updated_at":         schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
+			"connection_status":  schema.StringAttribute{MarkdownDescription: "Forge connection status.", Computed: true},
+			"timezone":           schema.StringAttribute{MarkdownDescription: "Server time zone.", Computed: true},
+			"local_public_key":   schema.StringAttribute{MarkdownDescription: "Public SSH key of the server.", Computed: true},
+			"tag_ids":            schema.SetAttribute{MarkdownDescription: "Tag IDs when Forge includes the relationship.", Computed: true, ElementType: types.StringType},
+			"php_version_ids":    schema.SetAttribute{MarkdownDescription: "PHP version IDs when Forge includes the relationship.", Computed: true, ElementType: types.StringType},
 		},
 	}
 }
@@ -141,24 +173,26 @@ func (r *orgTeamServerShareResource) Configure(_ context.Context, req resource.C
 }
 
 func (r *orgTeamServerShareResource) indexPath(m *orgTeamServerShareModel) string {
-	return fmt.Sprintf("/api/orgs/%s/teams/%d/servers", m.Organization.ValueString(), m.TeamID.ValueInt64())
+	return fmt.Sprintf("/api/orgs/%s/teams/%d/servers", url.PathEscape(m.Organization.ValueString()), m.TeamID.ValueInt64())
 }
 
 func (r *orgTeamServerShareResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan orgTeamServerShareModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state orgTeamServerShareModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	body := map[string]any{"server_id": plan.ServerID.ValueInt64()}
-	var a orgTeamServerShareAttributes
-	if _, err := r.client.Write(ctx, "POST", r.indexPath(&plan), body, &a); err != nil {
+	body := map[string]any{"server_id": state.ServerID.ValueInt64()}
+	if _, err := r.client.Write(ctx, "POST", r.indexPath(&state), body, nil); err != nil {
 		resp.Diagnostics.AddError("Unable to share Forge server with team", err.Error())
 		return
 	}
-	applyOrgTeamServerShareAttrs(&plan, &a)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	readErr := waitForOrgTeamItem(ctx, r.client, func() error { return r.readInto(ctx, &state) })
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if readErr != nil {
+		resp.Diagnostics.AddError("Unable to read team server share after create", readErr.Error())
+	}
 }
 
 func (r *orgTeamServerShareResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -168,16 +202,14 @@ func (r *orgTeamServerShareResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 
-	a, err := r.findShared(ctx, &state)
-	if err != nil {
+	if err := r.readInto(ctx, &state); err != nil {
+		if client.NotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
 		resp.Diagnostics.AddError("Unable to read Forge team server share", err.Error())
 		return
 	}
-	if a == nil {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	applyOrgTeamServerShareAttrs(&state, a)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -198,58 +230,42 @@ func (r *orgTeamServerShareResource) Delete(ctx context.Context, req resource.De
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	itemPath := fmt.Sprintf("%s/%d", r.indexPath(&state), state.ServerID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := deleteOrgTeamShare(ctx, r.client, r.indexPath(&state), state.ServerID.ValueInt64()); err != nil {
 		resp.Diagnostics.AddError("Unable to unshare Forge server from team", err.Error())
 	}
 }
 
 // ImportState accepts "organization/team_id/server_id".
 func (r *orgTeamServerShareResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/team_id/server_id\".")
-		return
-	}
-	teamID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	serverID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "team_id and server_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("team_id"), teamID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
+	importOrgIDs(ctx, req, resp, "team_id", "server_id")
 }
 
-// findShared lists the team's servers and returns the shared server matching
-// m.ServerID, or nil if it is no longer shared with the team.
-func (r *orgTeamServerShareResource) findShared(ctx context.Context, m *orgTeamServerShareModel) (*orgTeamServerShareAttributes, error) {
-	resources, err := r.client.List(ctx, r.indexPath(m))
+func (r *orgTeamServerShareResource) readInto(ctx context.Context, m *orgTeamServerShareModel) error {
+	share, err := readOrgTeamShare(ctx, r.client, m.Organization.ValueString(), m.TeamID.ValueInt64(), "servers", m.ServerID.ValueInt64())
 	if err != nil {
-		if client.NotFound(err) {
-			return nil, nil
-		}
-		return nil, err
+		return err
 	}
-	want := m.ServerID.ValueInt64()
-	for _, res := range resources {
-		var a orgTeamServerShareAttributes
-		if len(res.Attributes) == 0 {
-			continue
+	share, err = withRelationships(ctx, r.client, "/api/orgs/"+url.PathEscape(m.Organization.ValueString())+"/servers?include=tags,phpVersions", share, "tags", "phpVersions")
+	if err != nil {
+		return err
+	}
+	var a orgTeamServerShareAttributes
+	if err := share.Decode(&a); err != nil {
+		return err
+	}
+	if a.ID != 0 && a.ID != m.ServerID.ValueInt64() {
+		return fmt.Errorf("inconsistent server IDs in the Forge team share")
+	}
+	for name, dest := range map[string]*types.Set{"tags": &m.TagIDs, "phpVersions": &m.PHPVersionIDs} {
+		ids, err := orgRelationshipIDs(share, name)
+		if err != nil {
+			return err
 		}
-		if err := json.Unmarshal(res.Attributes, &a); err != nil {
-			return nil, fmt.Errorf("decoding shared server attributes: %w", err)
-		}
-		if a.ID == want {
-			return &a, nil
+		*dest, err = orgStringSet(ctx, ids)
+		if err != nil {
+			return err
 		}
 	}
-	return nil, nil
-}
-
-func applyOrgTeamServerShareAttrs(m *orgTeamServerShareModel, a *orgTeamServerShareAttributes) {
-	m.ServerID = types.Int64Value(a.ID)
 	m.Name = types.StringValue(a.Name)
 	m.Slug = types.StringValue(a.Slug)
 	m.Type = types.StringValue(a.Type)
@@ -261,4 +277,19 @@ func applyOrgTeamServerShareAttrs(m *orgTeamServerShareModel, a *orgTeamServerSh
 	m.PHPVersion = types.StringPointerValue(a.PHPVersion)
 	m.IsReady = types.BoolValue(a.IsReady)
 	m.CreatedAt = types.StringValue(a.CreatedAt)
+	m.CredentialID = types.Int64PointerValue(a.CredentialID)
+	m.UbuntuVersion = types.StringPointerValue(a.UbuntuVersion)
+	m.SSHPort = types.Int64Value(a.SSHPort)
+	m.Identifier = types.StringPointerValue(a.Identifier)
+	m.PHPCLIVersion = types.StringPointerValue(a.PHPCLIVersion)
+	m.OpcacheStatus = types.StringPointerValue(a.OpcacheStatus)
+	m.DatabaseType = types.StringPointerValue(a.DatabaseType)
+	m.DBStatus = types.StringPointerValue(a.DBStatus)
+	m.RedisStatus = types.StringPointerValue(a.RedisStatus)
+	m.Revoked = types.BoolValue(a.Revoked)
+	m.UpdatedAt = types.StringValue(a.UpdatedAt)
+	m.ConnectionStatus = types.StringPointerValue(a.ConnectionStatus)
+	m.Timezone = types.StringValue(a.Timezone)
+	m.LocalPublicKey = types.StringPointerValue(a.LocalPublicKey)
+	return nil
 }

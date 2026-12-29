@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -44,17 +45,18 @@ func (d *siteDeploymentStatusDataSource) Metadata(_ context.Context, req datasou
 	resp.TypeName = req.ProviderTypeName + "_site_deployment_status"
 }
 
-func (d *siteDeploymentStatusDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteDeploymentStatusDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the current deployment status of a Laravel Forge site (read-only singleton).",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the site runs on.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the site runs on.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site.", Required: true},
 			"status":       schema.StringAttribute{MarkdownDescription: "Current deployment status (one of `cancelled`, `deploying`, `failed`, `failed-build`, `finished`, `pending`, `queued`); null when no deployment has run.", Computed: true},
 			"started_at":   schema.StringAttribute{MarkdownDescription: "Timestamp the current deployment started.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteDeploymentStatusDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -77,7 +79,7 @@ func (d *siteDeploymentStatusDataSource) Read(ctx context.Context, req datasourc
 	}
 
 	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/deployments/status",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
+		url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
 	var a siteDeploymentStatusAttributes
 	if _, err := d.client.Get(ctx, path, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge deployment status", err.Error())

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -53,22 +54,23 @@ func (d *orgRecipeRunDataSource) Metadata(_ context.Context, req datasource.Meta
 	resp.TypeName = req.ProviderTypeName + "_org_recipe_run"
 }
 
-func (d *orgRecipeRunDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgRecipeRunDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge recipe run (log) by ID for a recipe in an organization.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"recipe":       schema.Int64Attribute{MarkdownDescription: "Numeric ID of the recipe.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the recipe run (log).", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"recipe":       schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the recipe.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the recipe run (log).", Required: true},
 			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server the recipe ran on.", Computed: true},
 			"executed_by":  schema.Int64Attribute{MarkdownDescription: "ID of the user who executed the run.", Computed: true},
 			"recipe_id":    schema.Int64Attribute{MarkdownDescription: "ID of the recipe that was run.", Computed: true},
 			"status":       schema.StringAttribute{MarkdownDescription: "Run status (`waiting`, `running`, `finished`, `failed`).", Computed: true},
-			"output":       schema.StringAttribute{MarkdownDescription: "Output captured from the run.", Computed: true},
+			"output":       schema.StringAttribute{MarkdownDescription: "Captured recipe output. This can contain secrets and is stored in state.", Computed: true, Sensitive: true},
 			"started_at":   schema.StringAttribute{MarkdownDescription: "Timestamp the run started.", Computed: true},
 			"finished_at":  schema.StringAttribute{MarkdownDescription: "Timestamp the run finished.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgRecipeRunDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -90,9 +92,9 @@ func (d *orgRecipeRunDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/recipes/%d/runs/%d", data.Organization.ValueString(), data.Recipe.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/recipes/%d/runs/%d", url.PathEscape(data.Organization.ValueString()), data.Recipe.ValueInt64(), data.ID.ValueInt64())
 	var a orgRecipeRunAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge recipe run", err.Error())
 		return
 	}

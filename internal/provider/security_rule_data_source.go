@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -25,9 +26,7 @@ type securityRuleDataSource struct {
 	client *client.Client
 }
 
-// securityRuleAttributes mirrors the JSON:API "attributes" of a security rule
-// (read shape). The object-valued "credentials" array is intentionally skipped
-// in this pass (scalars only). Verified against the live API 2026-06-06.
+// Forge omits security rule credentials from read responses.
 type securityRuleAttributes struct {
 	Name      string  `json:"name"`
 	Path      *string `json:"path"`
@@ -52,14 +51,14 @@ func (d *securityRuleDataSource) Metadata(_ context.Context, req datasource.Meta
 	resp.TypeName = req.ProviderTypeName + "_security_rule"
 }
 
-func (d *securityRuleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *securityRuleDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge security rule (HTTP basic-auth protection) on a site by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site the rule belongs to.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the security rule.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site the rule belongs to.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the security rule.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Security rule name.", Computed: true},
 			"path":         schema.StringAttribute{MarkdownDescription: "Protected path (null protects all routes).", Computed: true},
 			"status":       schema.StringAttribute{MarkdownDescription: "Provisioning status.", Computed: true},
@@ -67,6 +66,7 @@ func (d *securityRuleDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last-update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *securityRuleDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -91,9 +91,9 @@ func (d *securityRuleDataSource) Read(ctx context.Context, req datasource.ReadRe
 	// Single security-rule reads are server+site-scoped (the resource's
 	// links.self / live "Supported methods: GET" on the item path).
 	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/security-rules/%d",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.ID.ValueInt64())
+		url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.ID.ValueInt64())
 	var a securityRuleAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge security rule", err.Error())
 		return
 	}
