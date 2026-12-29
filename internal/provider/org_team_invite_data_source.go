@@ -6,7 +6,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/kirchDev/terraform-provider-laravelforge/internal/client"
 )
@@ -25,31 +24,25 @@ type orgTeamInviteDataSource struct {
 	client *client.Client
 }
 
-type orgTeamInviteDataSourceModel struct {
-	Organization types.String `tfsdk:"organization"`
-	TeamID       types.Int64  `tfsdk:"team_id"`
-	ID           types.Int64  `tfsdk:"id"`
-	Email        types.String `tfsdk:"email"`
-	CreatedAt    types.String `tfsdk:"created_at"`
-	UpdatedAt    types.String `tfsdk:"updated_at"`
-}
-
 func (d *orgTeamInviteDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_org_team_invite"
 }
 
-func (d *orgTeamInviteDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgTeamInviteDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single pending Laravel Forge team invitation by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"team_id":      schema.Int64Attribute{MarkdownDescription: "ID of the team.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the invitation.", Required: true},
-			"email":        schema.StringAttribute{MarkdownDescription: "Email address of the invited member.", Computed: true},
-			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
-			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
+			"organization":    schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"organization_id": schema.StringAttribute{MarkdownDescription: "JSON:API organization ID when Forge includes the relationship.", Computed: true},
+			"team_id":         schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the team.", Required: true},
+			"id":              schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the invitation.", Required: true},
+			"role_id":         schema.Int64Attribute{MarkdownDescription: "ID of the assigned role when returned by Forge.", Computed: true},
+			"email":           schema.StringAttribute{MarkdownDescription: "Email address of the invited member.", Computed: true},
+			"created_at":      schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
+			"updated_at":      schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgTeamInviteDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -65,22 +58,16 @@ func (d *orgTeamInviteDataSource) Configure(_ context.Context, req datasource.Co
 }
 
 func (d *orgTeamInviteDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
-	var data orgTeamInviteDataSourceModel
+	var data orgTeamInviteResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/teams/%d/invites/%d", data.Organization.ValueString(), data.TeamID.ValueInt64(), data.ID.ValueInt64())
-	var a orgTeamInviteAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	r := orgTeamInviteResource{client: d.client}
+	if err := r.readInto(ctx, &data); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge team invite", err.Error())
 		return
 	}
-
-	data.Email = types.StringValue(a.Email)
-	data.CreatedAt = types.StringPointerValue(a.CreatedAt)
-	data.UpdatedAt = types.StringPointerValue(a.UpdatedAt)
-
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

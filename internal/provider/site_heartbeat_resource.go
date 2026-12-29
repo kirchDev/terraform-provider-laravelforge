@@ -3,8 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"net/url"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -18,9 +20,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*siteHeartbeatResource)(nil)
-	_ resource.ResourceWithConfigure   = (*siteHeartbeatResource)(nil)
-	_ resource.ResourceWithImportState = (*siteHeartbeatResource)(nil)
+	_ resource.Resource                   = (*siteHeartbeatResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*siteHeartbeatResource)(nil)
+	_ resource.ResourceWithConfigure      = (*siteHeartbeatResource)(nil)
+	_ resource.ResourceWithImportState    = (*siteHeartbeatResource)(nil)
 )
 
 // NewSiteHeartbeatResource returns a new laravelforge_site_heartbeat resource.
@@ -61,19 +64,22 @@ func (r *siteHeartbeatResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *siteHeartbeatResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a cron-style heartbeat monitor on a Laravel Forge site.",
+		MarkdownDescription: "Monitors a Laravel Forge site by expecting regular pings. Import with `organization/server_id/site_id/heartbeat_id`. Protect access to the state file because it contains the ping URL.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server that owns the site.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the site the heartbeat belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -84,7 +90,7 @@ func (r *siteHeartbeatResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the heartbeat.",
+				MarkdownDescription: "The heartbeat name, up to 255 characters.",
 				Required:            true,
 			},
 			"grace_period": schema.Int64Attribute{
@@ -96,13 +102,11 @@ func (r *siteHeartbeatResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"custom_frequency": schema.StringAttribute{
-				MarkdownDescription: "A cron expression representing the custom frequency at which the client is expected to send a ping, used when `frequency` is set to -1.",
+				MarkdownDescription: "Cron expression. Required only with `frequency = -1`.",
 				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"status":   schema.StringAttribute{MarkdownDescription: "Current heartbeat status (`pending`, `beating`, or `missing`).", Computed: true},
-			"ping_url": schema.StringAttribute{MarkdownDescription: "The URL the client pings to report a heartbeat.", Computed: true},
+			"ping_url": schema.StringAttribute{MarkdownDescription: "Private URL used to report a heartbeat.", Sensitive: true, Computed: true},
 		},
 	}
 }
@@ -119,8 +123,8 @@ func (r *siteHeartbeatResource) Configure(_ context.Context, req resource.Config
 	r.client = c
 }
 
-func (r *siteHeartbeatResource) basePath(m *siteHeartbeatResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/heartbeats", m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+func (m *siteHeartbeatResourceModel) basePath() string {
+	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/heartbeats", url.PathEscape(m.Organization.ValueString()), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
 }
 
 func (r *siteHeartbeatResource) writeBody(m *siteHeartbeatResourceModel) map[string]any {
@@ -129,7 +133,7 @@ func (r *siteHeartbeatResource) writeBody(m *siteHeartbeatResourceModel) map[str
 		"grace_period": m.GracePeriod.ValueInt64(),
 		"frequency":    m.Frequency.ValueInt64(),
 	}
-	if !m.CustomFrequency.IsNull() && !m.CustomFrequency.IsUnknown() {
+	if m.Frequency.ValueInt64() == -1 && !m.CustomFrequency.IsNull() && !m.CustomFrequency.IsUnknown() {
 		body["custom_frequency"] = m.CustomFrequency.ValueString()
 	}
 	return body
@@ -142,19 +146,24 @@ func (r *siteHeartbeatResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), r.writeBody(&plan), nil)
+	idStr, err := r.client.Write(ctx, "POST", plan.basePath(), r.writeBody(&plan), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge heartbeat", err.Error())
 		return
 	}
-	id, err := strconv.ParseInt(idStr, 10, 64)
+	id, err := orgNumericID(idStr)
 	if err != nil {
-		resp.Diagnostics.AddError("Unexpected heartbeat ID", fmt.Sprintf("Forge returned a non-numeric heartbeat ID %q: %s", idStr, err))
+		resp.Diagnostics.AddError("Unexpected heartbeat ID", "Forge did not return a positive heartbeat ID. Check existing heartbeats before retrying.")
 		return
 	}
 	plan.ID = types.Int64Value(id)
+	plan.Status, plan.PingURL = types.StringNull(), types.StringNull()
 
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := plan.read(ctx, r.client); err != nil {
+		if retainAcceptedCreate(ctx, req, resp, plan.ID, types.StringNull(), err, "") {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		resp.Diagnostics.AddError("Unable to read heartbeat after create", err.Error())
 		return
 	}
@@ -168,7 +177,11 @@ func (r *siteHeartbeatResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	if err := r.readInto(ctx, &state); err != nil {
+	err := state.read(ctx, r.client)
+	if retainPendingRead(ctx, req, resp, types.StringNull(), err) {
+		return
+	}
+	if err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -186,12 +199,12 @@ func (r *siteHeartbeatResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	itemPath := fmt.Sprintf("%s/%d", r.basePath(&plan), plan.ID.ValueInt64())
+	itemPath := fmt.Sprintf("%s/%d", plan.basePath(), plan.ID.ValueInt64())
 	if _, err := r.client.Write(ctx, "PUT", itemPath, r.writeBody(&plan), nil); err != nil {
 		resp.Diagnostics.AddError("Unable to update Forge heartbeat", err.Error())
 		return
 	}
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := plan.read(ctx, r.client); err != nil {
 		resp.Diagnostics.AddError("Unable to read heartbeat after update", err.Error())
 		return
 	}
@@ -204,7 +217,7 @@ func (r *siteHeartbeatResource) Delete(ctx context.Context, req resource.DeleteR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.ID.ValueInt64())
+	itemPath := fmt.Sprintf("%s/%d", state.basePath(), state.ID.ValueInt64())
 	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
 		resp.Diagnostics.AddError("Unable to delete Forge heartbeat", err.Error())
 	}
@@ -212,36 +225,68 @@ func (r *siteHeartbeatResource) Delete(ctx context.Context, req resource.DeleteR
 
 // ImportState accepts "organization/server_id/site_id/heartbeat_id".
 func (r *siteHeartbeatResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 4 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id/heartbeat_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	heartbeatID, err3 := strconv.ParseInt(parts[3], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id, site_id and heartbeat_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), heartbeatID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "site_id", "id")
 }
 
-// readInto GETs the heartbeat identified by m and fills its fields.
-func (r *siteHeartbeatResource) readInto(ctx context.Context, m *siteHeartbeatResourceModel) error {
-	itemPath := fmt.Sprintf("%s/%d", r.basePath(m), m.ID.ValueInt64())
+func validHeartbeatGracePeriod(grace int64) bool {
+	return slices.Contains([]int64{1, 2, 5, 10, 30, 60}, grace)
+}
+
+func (r *siteHeartbeatResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m siteHeartbeatResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !m.Name.IsNull() && !m.Name.IsUnknown() && (strings.TrimSpace(m.Name.ValueString()) == "" || utf8.RuneCountInString(m.Name.ValueString()) > 255) {
+		resp.Diagnostics.AddAttributeError(path.Root("name"), "Invalid heartbeat name", "Use a non-empty name of at most 255 characters.")
+	}
+	if !m.GracePeriod.IsNull() && !m.GracePeriod.IsUnknown() && !validHeartbeatGracePeriod(m.GracePeriod.ValueInt64()) {
+		resp.Diagnostics.AddAttributeError(path.Root("grace_period"), "Invalid heartbeat grace period", "Choose 1, 2, 5, 10, 30 or 60 minutes.")
+	}
+	if m.Frequency.IsNull() || m.Frequency.IsUnknown() {
+		return
+	}
+	switch m.Frequency.ValueInt64() {
+	case -1:
+		if !m.CustomFrequency.IsUnknown() && strings.TrimSpace(m.CustomFrequency.ValueString()) == "" {
+			resp.Diagnostics.AddAttributeError(path.Root("custom_frequency"), "Missing heartbeat schedule", "Supply a cron expression when frequency is -1.")
+		}
+	case 1, 5, 10, 30, 60, 1440, 10080, 312480:
+		if !m.CustomFrequency.IsNull() && !m.CustomFrequency.IsUnknown() {
+			resp.Diagnostics.AddAttributeError(path.Root("custom_frequency"), "Unexpected heartbeat schedule", "Set frequency to -1 to use custom_frequency.")
+		}
+	default:
+		resp.Diagnostics.AddAttributeError(path.Root("frequency"), "Invalid heartbeat frequency", "Choose 1, 5, 10, 30, 60, 1440, 10080, 312480 or -1 for a custom schedule.")
+	}
+}
+
+// Reuse the same null handling for refresh, import and data source reads.
+func (m *siteHeartbeatResourceModel) read(ctx context.Context, c *client.Client) error {
+	itemPath := fmt.Sprintf("%s/%d", m.basePath(), m.ID.ValueInt64())
 	var a siteHeartbeatAttributes
-	if _, err := r.client.Get(ctx, itemPath, &a); err != nil {
+	item, err := readTypedResource(ctx, c, itemPath, "heartbeats")
+	if err != nil {
 		return err
 	}
+	if err := item.Decode(&a); err != nil {
+		return err
+	}
+	if err = validateProcessRead(item.ID, m.ID, a.Name != "" && a.Frequency != 0 && a.GracePeriod > 0); err != nil {
+		return err
+	}
+	m.setAttributes(a)
+	return nil
+}
+
+func (m *siteHeartbeatResourceModel) setAttributes(a siteHeartbeatAttributes) {
 	m.Name = types.StringValue(a.Name)
 	m.Status = types.StringPointerValue(a.Status)
 	m.GracePeriod = types.Int64Value(a.GracePeriod)
 	m.Frequency = types.Int64Value(a.Frequency)
-	m.CustomFrequency = types.StringPointerValue(a.CustomFrequency)
+	m.CustomFrequency = types.StringNull()
+	if a.Frequency == -1 {
+		m.CustomFrequency = types.StringPointerValue(a.CustomFrequency)
+	}
 	m.PingURL = types.StringPointerValue(a.PingURL)
-	return nil
 }

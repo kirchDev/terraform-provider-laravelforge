@@ -36,16 +36,17 @@ func (d *siteEnvironmentDataSource) Metadata(_ context.Context, req datasource.M
 	resp.TypeName = req.ProviderTypeName + "_site_environment"
 }
 
-func (d *siteEnvironmentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteEnvironmentDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Fetches the `.env` file contents of a Laravel Forge site (singleton per site).",
+		MarkdownDescription: "Reads and stores the complete `.env` file in state. Protect access to that state.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server the site belongs to.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "ID of the site whose environment is fetched.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the site belongs to.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the site whose environment is fetched.", Required: true},
 			"content":      schema.StringAttribute{MarkdownDescription: "The current `.env` file contents as returned by Forge.", Computed: true, Sensitive: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteEnvironmentDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -67,14 +68,18 @@ func (d *siteEnvironmentDataSource) Read(ctx context.Context, req datasource.Rea
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/environment", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
+	path := siteWritePath(data.Organization, data.ServerID, data.SiteID) + "/environment"
 	var a siteEnvironmentAttributes
 	if _, err := d.client.Get(ctx, path, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge site environment", err.Error())
 		return
 	}
 
-	data.Content = types.StringValue(a.Content)
+	if a.Content == nil {
+		resp.Diagnostics.AddError("Unable to read Forge site environment", "Forge omitted the file contents.")
+		return
+	}
+	data.Content = types.StringValue(*a.Content)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

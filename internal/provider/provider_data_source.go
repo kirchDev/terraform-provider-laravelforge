@@ -53,11 +53,11 @@ func (d *providerDataSource) Metadata(_ context.Context, req datasource.Metadata
 	resp.TypeName = req.ProviderTypeName + "_provider"
 }
 
-func (d *providerDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *providerDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge server provider (e.g. DigitalOcean, AWS, Hetzner) from the global catalog by ID. Providers are global, not scoped to an organization.",
 		Attributes: map[string]schema.Attribute{
-			"id":                  schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server provider.", Required: true},
+			"id":                  schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server provider.", Required: true},
 			"name":                schema.StringAttribute{MarkdownDescription: "Human-readable provider name.", Computed: true},
 			"slug":                schema.StringAttribute{MarkdownDescription: "Provider slug used when provisioning (e.g. `ocean2`, `aws`).", Computed: true},
 			"simple_name":         schema.StringAttribute{MarkdownDescription: "Short display name for the provider, if exposed.", Computed: true},
@@ -67,6 +67,7 @@ func (d *providerDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			"default_region_code": schema.StringAttribute{MarkdownDescription: "Default region code for the provider, if any.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *providerDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -91,7 +92,7 @@ func (d *providerDataSource) Read(ctx context.Context, req datasource.ReadReques
 	// Providers are a global catalog, not org-scoped: /api/providers/{provider}.
 	path := fmt.Sprintf("/api/providers/%d", data.ID.ValueInt64())
 	var a providerAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge provider", err.Error())
 		return
 	}

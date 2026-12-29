@@ -29,6 +29,7 @@ type siteComposerCredentialDataSourceModel struct {
 	Organization types.String `tfsdk:"organization"`
 	ServerID     types.Int64  `tfsdk:"server_id"`
 	SiteID       types.Int64  `tfsdk:"site_id"`
+	ID           types.String `tfsdk:"id"`
 	Repository   types.String `tfsdk:"repository"`
 	Username     types.String `tfsdk:"username"`
 	Password     types.String `tfsdk:"password"`
@@ -38,18 +39,20 @@ func (d *siteComposerCredentialDataSource) Metadata(_ context.Context, req datas
 	resp.TypeName = req.ProviderTypeName + "_site_composer_credential"
 }
 
-func (d *siteComposerCredentialDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteComposerCredentialDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge Composer authentication credential for a repository host on a site.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site the credential belongs to.", Required: true},
-			"repository":   schema.StringAttribute{MarkdownDescription: "Repository host the credential authenticates against.", Required: true},
+			"id":           schema.StringAttribute{MarkdownDescription: "Opaque credential ID returned by Forge.", Computed: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site the credential belongs to.", Required: true},
+			"repository":   schema.StringAttribute{Validators: credentialValidators(), MarkdownDescription: "Repository host the credential authenticates against.", Required: true},
 			"username":     schema.StringAttribute{MarkdownDescription: "Username for the Composer credential.", Computed: true},
-			"password":     schema.StringAttribute{MarkdownDescription: "Password (or token) for the Composer credential.", Computed: true, Sensitive: true},
+			"password":     schema.StringAttribute{MarkdownDescription: "Composer password or token. Sensitive values are stored in Terraform state.", Computed: true, Sensitive: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteComposerCredentialDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -71,17 +74,20 @@ func (d *siteComposerCredentialDataSource) Read(ctx context.Context, req datasou
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/composer/credentials/%s",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.Repository.ValueString())
+	item := siteComposerCredentialPath(data.Organization, data.ServerID, data.SiteID, data.Repository.ValueString())
 	var a siteComposerCredentialAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	id, err := d.client.Get(ctx, item, &a)
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge composer credential", err.Error())
 		return
 	}
-
-	data.Repository = types.StringValue(a.Repository)
+	if a.Repository != "" && normalizeNpmRegistry(a.Repository) != normalizeNpmRegistry(data.Repository.ValueString()) {
+		resp.Diagnostics.AddError("Unexpected Forge credential", "Forge returned a different repository.")
+		return
+	}
+	data.ID = types.StringValue(id)
+	data.Password = types.StringPointerValue(a.Password)
 	data.Username = types.StringValue(a.Username)
-	data.Password = types.StringValue(a.Password)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

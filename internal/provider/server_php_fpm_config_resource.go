@@ -2,8 +2,8 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,13 +16,6 @@ import (
 
 	"github.com/kirchDev/terraform-provider-laravelforge/internal/client"
 )
-
-// --- Singleton-resource pattern. The php-fpm configuration is a single object
-// hanging off a server's PHP version (no separate ID): it is read via GET
-// (show) + replaced via PUT (update). Identity is the parent ids only
-// (organization, server_id, php_version); create == update (PUT), and remove is
-// a no-op (Forge has no destroy endpoint for the fpm config). The PUT body
-// field is `config`; the read response echoes it as `configuration`. ---
 
 var (
 	_ resource.Resource                = (*serverPHPFpmConfigResource)(nil)
@@ -39,12 +32,6 @@ type serverPHPFpmConfigResource struct {
 	client *client.Client
 }
 
-// serverPHPFpmConfigAttributes mirrors the JSON:API "attributes" of a php-fpm
-// configuration (read shape).
-type serverPHPFpmConfigAttributes struct {
-	Configuration string `json:"configuration"`
-}
-
 type serverPHPFpmConfigResourceModel struct {
 	Organization  types.String `tfsdk:"organization"`
 	ServerID      types.Int64  `tfsdk:"server_id"`
@@ -58,27 +45,27 @@ func (r *serverPHPFpmConfigResource) Metadata(_ context.Context, req resource.Me
 
 func (r *serverPHPFpmConfigResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages the php-fpm configuration for a given PHP version on a Laravel Forge server. " +
-			"The configuration is a singleton on the server's PHP version (no separate ID): it is read via " +
-			"`GET` and replaced via `PUT`, and removing the resource leaves the configuration in place " +
-			"(Forge has no destroy endpoint for it).",
+		MarkdownDescription: "Manages PHP-FPM configuration for an installed PHP release. Import as `organization/server_id/php_version`. Removing this resource leaves the file in place.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the PHP version belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"php_version": schema.StringAttribute{
-				MarkdownDescription: "PHP version key whose php-fpm configuration is managed (e.g. `php82`).",
+				MarkdownDescription: "Installation ID as a string. A Forge key such as `php86` or dotted release such as `8.6` is also accepted when it identifies a single installation.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"configuration": schema.StringAttribute{
+				Sensitive:           true,
 				MarkdownDescription: "The php-fpm configuration content.",
 				Required:            true,
 			},
@@ -98,30 +85,13 @@ func (r *serverPHPFpmConfigResource) Configure(_ context.Context, req resource.C
 	r.client = c
 }
 
-// configPath is the singleton path for the server PHP version's php-fpm config.
-func (r *serverPHPFpmConfigResource) configPath(m *serverPHPFpmConfigResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/php/versions/%s/configs/fpm",
-		m.Organization.ValueString(), m.ServerID.ValueInt64(), m.PHPVersion.ValueString())
-}
-
-// write PUTs the planned configuration and refreshes it from the response.
 func (r *serverPHPFpmConfigResource) write(ctx context.Context, m *serverPHPFpmConfigResourceModel) error {
-	body := map[string]any{"config": m.Configuration.ValueString()}
-
-	var a serverPHPFpmConfigAttributes
-	if _, err := r.client.Write(ctx, "PUT", r.configPath(m), body, &a); err != nil {
+	endpoint, err := serverPHPFPMPath(ctx, r.client, m.Organization.ValueString(), m.ServerID.ValueInt64(), m.PHPVersion.ValueString())
+	if err != nil {
 		return err
 	}
-	r.apply(m, &a)
-	return nil
-}
-
-// apply copies response attributes onto the model. configuration stays as
-// planned when the API echoes empty (the PUT body is authoritative).
-func (r *serverPHPFpmConfigResource) apply(m *serverPHPFpmConfigResourceModel, a *serverPHPFpmConfigAttributes) {
-	if a.Configuration != "" {
-		m.Configuration = types.StringValue(a.Configuration)
-	}
+	_, err = writeServerPHPConfiguration(ctx, r.client, endpoint, m.Configuration, types.StringNull())
+	return err
 }
 
 func (r *serverPHPFpmConfigResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -144,16 +114,20 @@ func (r *serverPHPFpmConfigResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 
-	var a serverPHPFpmConfigAttributes
-	if _, err := r.client.Get(ctx, r.configPath(&state), &a); err != nil {
-		if client.NotFound(err) {
+	endpoint, err := serverPHPFPMPath(ctx, r.client, state.Organization.ValueString(), state.ServerID.ValueInt64(), state.PHPVersion.ValueString())
+	var actual types.String
+	if err == nil {
+		actual, err = readServerPHPConfiguration(ctx, r.client, endpoint, types.StringNull())
+	}
+	if err != nil {
+		if client.NotFound(err) || errors.Is(err, errMissingPHPVersion) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read Forge php-fpm configuration", err.Error())
 		return
 	}
-	r.apply(&state, &a)
+	state.Configuration = serverPHPConfigurationState(state.Configuration, actual)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -179,13 +153,13 @@ func (r *serverPHPFpmConfigResource) Delete(_ context.Context, _ resource.Delete
 // ImportState accepts "organization/server_id/php_version".
 func (r *serverPHPFpmConfigResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
+	if len(parts) != 3 || !validOrgSegment(parts[0]) {
 		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/php_version\".")
 		return
 	}
-	serverID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id must be numeric.")
+	serverID, err := orgNumericID(parts[1])
+	if err != nil || serverID < 1 || (installedPHPID(parts[2]).IsNull() && !validServerPHPKey(serverPHPKey(parts[2]))) {
+		resp.Diagnostics.AddError("Invalid import ID", "Provide a positive server ID and a PHP installation ID or valid release.")
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)

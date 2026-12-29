@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -43,13 +44,13 @@ func (d *serverBackgroundProcessDataSource) Metadata(_ context.Context, req data
 	resp.TypeName = req.ProviderTypeName + "_server_background_process"
 }
 
-func (d *serverBackgroundProcessDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverBackgroundProcessDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single background process by ID on a Laravel Forge server.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server the background process runs on.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the background process.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the background process runs on.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the background process.", Required: true},
 			"type":         schema.StringAttribute{MarkdownDescription: "JSON:API resource type.", Computed: true},
 			"command":      schema.StringAttribute{MarkdownDescription: "The command that the background process is running.", Computed: true},
 			"user":         schema.StringAttribute{MarkdownDescription: "The user that the background process is running as.", Computed: true},
@@ -59,6 +60,7 @@ func (d *serverBackgroundProcessDataSource) Schema(_ context.Context, _ datasour
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverBackgroundProcessDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -73,27 +75,57 @@ func (d *serverBackgroundProcessDataSource) Configure(_ context.Context, req dat
 	d.client = c
 }
 
+func backgroundProcessesPath(org types.String, server types.Int64) string {
+	return fmt.Sprintf("/api/orgs/%s/servers/%d/background-processes", url.PathEscape(org.ValueString()), server.ValueInt64())
+}
+
 func (d *serverBackgroundProcessDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data serverBackgroundProcessDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/background-processes/%d", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.ID.ValueInt64())
-	var a serverBackgroundProcessAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := data.read(ctx, d.client); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge background process", err.Error())
 		return
 	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
 
-	data.Type = types.StringValue("backgroundProcesses")
+// Forge only returns these fields. A resource refresh preserves all creation
+// settings and the Supervisor configuration already held in state.
+func (data *serverBackgroundProcessDataSourceModel) read(ctx context.Context, c *client.Client) error {
+	path := fmt.Sprintf("%s/%d", backgroundProcessesPath(data.Organization, data.ServerID), data.ID.ValueInt64())
+	item, err := readTypedResource(ctx, c, path, "backgroundProcesses")
+	if err != nil {
+		return err
+	}
+	var a serverBackgroundProcessAttributes
+	if err := item.Decode(&a); err != nil {
+		return err
+	}
+	if err := validateProcessRead(item.ID, data.ID, a.Status != "" && a.Processes != nil && a.Command != "" && a.User != ""); err != nil {
+		return err
+	}
+	data.Type = types.StringValue(item.Type)
 	data.Command = types.StringValue(a.Command)
 	data.User = types.StringValue(a.User)
 	data.Directory = types.StringPointerValue(a.Directory)
-	data.Processes = types.Int64Value(a.Processes)
+	data.Processes = types.Int64PointerValue(a.Processes)
 	data.Status = types.StringValue(a.Status)
 	data.CreatedAt = types.StringValue(a.CreatedAt)
+	return nil
+}
 
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+// Job, process and heartbeat item reads are authoritative for replace-only
+// arguments. Never let a mismatched or empty response erase those arguments.
+func validateProcessRead(rawID string, expected types.Int64, complete bool) error {
+	id, err := orgNumericID(rawID)
+	if err != nil || id != expected.ValueInt64() {
+		return fmt.Errorf("expected resource ID %d in the Forge response", expected.ValueInt64())
+	}
+	if !complete {
+		return fmt.Errorf("missing required attributes for Forge resource %d", id)
+	}
+	return nil
 }

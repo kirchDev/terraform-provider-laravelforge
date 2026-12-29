@@ -25,9 +25,7 @@ type teamDataSource struct {
 	client *client.Client
 }
 
-// teamAttributes mirrors the JSON:API "attributes" of a team resource. Only
-// scalar fields are mapped; the object/array fields (users, invites) are
-// skipped in this pass.
+// Forge exposes members and pending invites at separate team endpoints.
 type teamAttributes struct {
 	Name      string  `json:"name"`
 	CreatedAt *string `json:"created_at"`
@@ -38,6 +36,7 @@ type teamDataSourceModel struct {
 	Organization types.String `tfsdk:"organization"`
 	ID           types.Int64  `tfsdk:"id"`
 	Name         types.String `tfsdk:"name"`
+	Users        types.Set    `tfsdk:"users"`
 	CreatedAt    types.String `tfsdk:"created_at"`
 	UpdatedAt    types.String `tfsdk:"updated_at"`
 }
@@ -46,17 +45,26 @@ func (d *teamDataSource) Metadata(_ context.Context, req datasource.MetadataRequ
 	resp.TypeName = req.ProviderTypeName + "_team"
 }
 
-func (d *teamDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *teamDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge team by ID within an organization.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the team.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the team.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Team name.", Computed: true},
-			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
-			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
+			"users": schema.SetNestedAttribute{
+				MarkdownDescription: "Current team memberships and their assigned roles.",
+				Computed:            true,
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"id":      schema.Int64Attribute{MarkdownDescription: "Organization user ID.", Computed: true},
+					"role_id": schema.Int64Attribute{MarkdownDescription: "Assigned role ID when returned by Forge.", Computed: true},
+				}},
+			},
+			"created_at": schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
+			"updated_at": schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *teamDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -78,16 +86,13 @@ func (d *teamDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/teams/%d", data.Organization.ValueString(), data.ID.ValueInt64())
-	var a teamAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	team := teamResourceModel{Organization: data.Organization, ID: data.ID}
+	r := teamResource{client: d.client}
+	if err := r.readInto(ctx, &team); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge team", err.Error())
 		return
 	}
-
-	data.Name = types.StringValue(a.Name)
-	data.CreatedAt = types.StringPointerValue(a.CreatedAt)
-	data.UpdatedAt = types.StringPointerValue(a.UpdatedAt)
-
+	data.Name, data.Users = team.Name, team.Users
+	data.CreatedAt, data.UpdatedAt = team.CreatedAt, team.UpdatedAt
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

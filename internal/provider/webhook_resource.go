@@ -3,10 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -39,6 +36,7 @@ type webhookResourceModel struct {
 	ID           types.Int64  `tfsdk:"id"`
 	URL          types.String `tfsdk:"url"`
 	CreatedAt    types.String `tfsdk:"created_at"`
+	UpdatedAt    types.String `tfsdk:"updated_at"`
 }
 
 func (r *webhookResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -50,16 +48,19 @@ func (r *webhookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 		MarkdownDescription: "Manages a deployment webhook on a Laravel Forge site. Forge has no update endpoint for webhooks, so any change to `url` replaces the resource.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "Numeric ID of the server the site belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "Numeric ID of the site to attach the webhook to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -69,11 +70,12 @@ func (r *webhookResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
-			"url": schema.StringAttribute{
-				MarkdownDescription: "URL the webhook posts to on deployment. Create-only; changing it replaces the webhook.",
+			"url": schema.StringAttribute{Sensitive: true,
+				MarkdownDescription: "URL the webhook posts to on deployment. Changing it replaces the webhook. Protect access to the state file.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
+			"updated_at": schema.StringAttribute{Computed: true, MarkdownDescription: "Last update timestamp."},
 			"created_at": schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 		},
 	}
@@ -92,8 +94,7 @@ func (r *webhookResource) Configure(_ context.Context, req resource.ConfigureReq
 }
 
 func (r *webhookResource) basePath(m *webhookResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/webhooks",
-		m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+	return siteWritePath(m.Organization, m.ServerID, m.SiteID) + "/webhooks"
 }
 
 func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -105,19 +106,35 @@ func (r *webhookResource) Create(ctx context.Context, req resource.CreateRequest
 
 	body := map[string]any{"url": plan.URL.ValueString()}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.CreateAndFind(ctx, r.basePath(&plan), body, func(item client.RawResource) (bool, error) {
+		var a webhookAttributes
+		if err := item.Decode(&a); err != nil {
+			return false, err
+		}
+		return a.URL == plan.URL.ValueString(), nil
+	})
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge webhook", err.Error())
 		return
 	}
-	id, err := strconv.ParseInt(idStr, 10, 64)
+	id, err := orgNumericID(idStr)
 	if err != nil {
-		resp.Diagnostics.AddError("Unexpected webhook ID", fmt.Sprintf("Forge returned a non-numeric webhook ID %q: %s", idStr, err))
+		resp.Diagnostics.AddError("Unexpected webhook ID", "Inspect the webhook in Forge before retrying.")
 		return
 	}
 	plan.ID = types.Int64Value(id)
 
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := r.client.WaitFor(ctx, func() (bool, error) {
+		err := r.readInto(ctx, &plan)
+		if client.NotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}); err != nil {
+		if retainAcceptedCreate(ctx, req, resp, plan.ID, types.StringNull(), err, "") {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		resp.Diagnostics.AddError("Unable to read webhook after create", err.Error())
 		return
 	}
@@ -131,7 +148,11 @@ func (r *webhookResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	if err := r.readInto(ctx, &state); err != nil {
+	err := r.readInto(ctx, &state)
+	if retainCheckedRead(ctx, req, resp, state.URL.ValueString() != "", types.StringNull(), err) {
+		return
+	}
+	if err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -165,39 +186,25 @@ func (r *webhookResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.ID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := r.client.DeleteAndWait(ctx, itemPath); err != nil {
 		resp.Diagnostics.AddError("Unable to delete Forge webhook", err.Error())
 	}
 }
 
 // ImportState accepts "organization/server_id/site_id/webhook_id".
 func (r *webhookResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 4 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id/webhook_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	webhookID, err3 := strconv.ParseInt(parts[3], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id, site_id and webhook_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), webhookID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "site_id", "id")
 }
 
 // readInto GETs the webhook identified by m and fills the computed fields.
 func (r *webhookResource) readInto(ctx context.Context, m *webhookResourceModel) error {
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(m), m.ID.ValueInt64())
 	var a webhookAttributes
-	if _, err := r.client.Get(ctx, itemPath, &a); err != nil {
+	if err := readNumericItem(ctx, r.client, itemPath, m.ID, &a, "deploymentWebhooks"); err != nil {
 		return err
 	}
 	m.URL = types.StringValue(a.URL)
 	m.CreatedAt = types.StringValue(a.CreatedAt)
+	m.UpdatedAt = types.StringPointerValue(a.UpdatedAt)
 	return nil
 }

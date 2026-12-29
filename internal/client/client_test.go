@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -118,6 +119,39 @@ func TestListReturnsRawResources(t *testing.T) {
 	}
 }
 
+func TestUpdateResourceAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, id string
+		code           int
+		invalid        bool
+	}{
+		{"empty", "", "", 204, false},
+		{"identity", `{"data":{"type":"servers","id":"7"}}`, "7", 200, false},
+		{"invalid json", "private-value", "", 200, true},
+		{"empty object", `{}`, "", 200, true},
+		{"null", `{"data":null}`, "", 200, true},
+		{"array", `{"data":[{"type":"servers","id":"7"}]}`, "", 200, true},
+		{"missing id", `{"data":{"type":"servers"}}`, "", 200, true},
+		{"missing type", `{"data":{"id":"7"}}`, "", 200, true},
+		{"denied", `{"message":"private-value"}`, "", 403, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec recorded
+			c := newServer(t, &rec, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			item, err := c.UpdateResource(t.Context(), "/api/orgs/test/servers/7", map[string]string{"timezone": "UTC"})
+			if rec.method != http.MethodPut || string(rec.body) != `{"timezone":"UTC"}` || (err != nil) != tc.invalid || item.ID != tc.id {
+				t.Fatalf("incorrect settings request or identity for %s", tc.name)
+			}
+			if err != nil && (strings.Contains(err.Error(), "private-value") || RequestFailed(err, http.MethodPut) != (tc.code == 403)) {
+				t.Fatal("response details leaked or a protocol error was classified as a rejected write")
+			}
+		})
+	}
+}
+
 func TestWriteSendsFlatBody(t *testing.T) {
 	// Writes must be a FLAT JSON map, NOT a JSON:API {"data":{"attributes":...}}
 	// envelope. This is the single most regression-prone part of the contract.
@@ -224,5 +258,18 @@ func TestNotFoundClassifiesStatus(t *testing.T) {
 	}
 	if apiErr.Method != http.MethodPost {
 		t.Errorf("APIError.Method = %q", apiErr.Method)
+	}
+}
+func TestForbiddenExplainsAccessWithoutRetryOrEcho(t *testing.T) {
+	var rec recorded
+	var calls int
+	c := newServer(t, &rec, func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":"private-body"}`)
+	})
+	_, err := c.Get(t.Context(), "/api/orgs/test/servers/3/logs/error?filter=private-query", nil)
+	if err == nil || NotFound(err) || calls != 1 || !strings.Contains(err.Error(), "403 Forbidden") || !strings.Contains(err.Error(), "permissions") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("unexpected access denial (%d attempts): %v", calls, err)
 	}
 }

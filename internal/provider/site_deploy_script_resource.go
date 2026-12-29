@@ -3,8 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -41,7 +39,7 @@ type siteDeployScriptResource struct {
 // script (read shape).
 type siteDeployScriptAttributes struct {
 	Content    *string `json:"content"`
-	AutoSource bool    `json:"auto_source"`
+	AutoSource *bool   `json:"auto_source"`
 }
 
 type siteDeployScriptResourceModel struct {
@@ -64,21 +62,24 @@ func (r *siteDeployScriptResource) Schema(_ context.Context, _ resource.SchemaRe
 			"in place (Forge has no destroy endpoint for it).",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the site belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the site whose deployment script is managed.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
-			"content": schema.StringAttribute{
+			"content": schema.StringAttribute{Sensitive: true,
 				MarkdownDescription: "The content of the deployment script.",
 				Required:            true,
 			},
@@ -105,14 +106,44 @@ func (r *siteDeployScriptResource) Configure(_ context.Context, req resource.Con
 
 // scriptPath is the singleton path for the site's deployment script.
 func (r *siteDeployScriptResource) scriptPath(m *siteDeployScriptResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/deployments/script",
-		m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+	return siteWritePath(m.Organization, m.ServerID, m.SiteID) + "/deployments/script"
 }
 
 // write PUTs the planned script and refreshes computed fields from the response.
-func (r *siteDeployScriptResource) write(ctx context.Context, m *siteDeployScriptResourceModel) error {
+func (r *siteDeployScriptResource) write(ctx context.Context, m, prior *siteDeployScriptResourceModel) error {
+	if !configured(m.Content) {
+		return fmt.Errorf("a known deployment script is required before writing")
+	}
 	body := map[string]any{"content": m.Content.ValueString()}
-	if !m.AutoSource.IsNull() && !m.AutoSource.IsUnknown() {
+	setSource := configured(m.AutoSource)
+	if prior != nil {
+		// Forge requires the whole script even for an auto_source change.
+		// Never replay an older file or overwrite an intervening edit.
+		var current siteDeployScriptAttributes
+		if _, err := r.client.Get(ctx, r.scriptPath(m), &current); err != nil {
+			return err
+		}
+		matches := func(value types.String) bool {
+			if current.Content == nil {
+				return value.IsNull()
+			}
+			return configured(value) && sameFileContents(value.ValueString(), *current.Content)
+		}
+		source := types.BoolPointerValue(current.AutoSource)
+		if !matches(prior.Content) && !matches(m.Content) || source.IsNull() ||
+			setSource && !source.Equal(prior.AutoSource) && !source.Equal(m.AutoSource) {
+			return fmt.Errorf("the deployment script or auto_source changed after planning or could not be verified. Refresh and review a new plan")
+		}
+		setSource = setSource && !source.Equal(m.AutoSource)
+		if matches(m.Content) {
+			if !setSource {
+				m.AutoSource = source
+				return nil
+			}
+			body["content"] = *current.Content
+		}
+	}
+	if setSource {
 		body["auto_source"] = m.AutoSource.ValueBool()
 	}
 
@@ -120,26 +151,25 @@ func (r *siteDeployScriptResource) write(ctx context.Context, m *siteDeployScrip
 	if _, err := r.client.Write(ctx, "PUT", r.scriptPath(m), body, &a); err != nil {
 		return err
 	}
-	r.apply(m, &a)
-	return nil
-}
-
-// apply copies response attributes onto the model. content stays as planned when
-// the API echoes null (the PUT body is authoritative).
-func (r *siteDeployScriptResource) apply(m *siteDeployScriptResourceModel, a *siteDeployScriptAttributes) {
-	if a.Content != nil {
-		m.Content = types.StringValue(*a.Content)
+	// A nullable script in the synchronous response is not a replacement
+	// for the value just written. A later GET independently detects removal.
+	if a.Content != nil && !sameFileContents(m.Content.ValueString(), *a.Content) {
+		return fmt.Errorf("the Forge API returned different deployment script contents after the update")
 	}
-	m.AutoSource = types.BoolValue(a.AutoSource)
+	if a.AutoSource == nil || (configured(m.AutoSource) && m.AutoSource.ValueBool() != *a.AutoSource) {
+		return fmt.Errorf("the Forge API did not confirm the requested auto_source setting")
+	}
+	m.AutoSource = types.BoolValue(*a.AutoSource)
+	return nil
 }
 
 func (r *siteDeployScriptResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan siteDeployScriptResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.write(ctx, &plan); err != nil {
+	if err := r.write(ctx, &plan, nil); err != nil {
 		resp.Diagnostics.AddError("Unable to set Forge deployment script", err.Error())
 		return
 	}
@@ -162,17 +192,36 @@ func (r *siteDeployScriptResource) Read(ctx context.Context, req resource.ReadRe
 		resp.Diagnostics.AddError("Unable to read Forge deployment script", err.Error())
 		return
 	}
-	r.apply(&state, &a)
+	if a.Content == nil || !configured(state.Content) || !sameFileContents(state.Content.ValueString(), *a.Content) {
+		state.Content = types.StringPointerValue(a.Content)
+	}
+	state.AutoSource = types.BoolPointerValue(a.AutoSource)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *siteDeployScriptResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan siteDeployScriptResourceModel
+	var plan, prior siteDeployScriptResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	validateSiteItemScope(&resp.Diagnostics, plan.Organization, plan.ServerID, plan.SiteID)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.write(ctx, &plan); err != nil {
+	if plan.Organization.IsUnknown() || plan.ServerID.IsUnknown() || plan.SiteID.IsUnknown() ||
+		!plan.Organization.Equal(prior.Organization) || !plan.ServerID.Equal(prior.ServerID) || !plan.SiteID.Equal(prior.SiteID) {
+		resp.Diagnostics.AddError("Unexpected deployment script scope", "Refresh and review the organization, server and site before updating.")
+		return
+	}
+	if plan.AutoSource.IsUnknown() {
+		// Omitted computed settings are learned from Forge.
+		var source types.Bool
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("auto_source"), &source)...)
+		if resp.Diagnostics.HasError() || !source.IsNull() {
+			resp.Diagnostics.AddError("Incomplete deployment script", "Resolve auto_source before updating the script.")
+			return
+		}
+	}
+	if err := r.write(ctx, &plan, &prior); err != nil {
 		resp.Diagnostics.AddError("Unable to update Forge deployment script", err.Error())
 		return
 	}
@@ -187,18 +236,5 @@ func (r *siteDeployScriptResource) Delete(_ context.Context, _ resource.DeleteRe
 
 // ImportState accepts "organization/server_id/site_id".
 func (r *siteDeployScriptResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and site_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "site_id")
 }

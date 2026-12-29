@@ -3,9 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"net/url"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -19,6 +20,7 @@ import (
 
 var (
 	_ resource.Resource                = (*recipeResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*recipeResource)(nil)
 	_ resource.ResourceWithConfigure   = (*recipeResource)(nil)
 	_ resource.ResourceWithImportState = (*recipeResource)(nil)
 )
@@ -44,6 +46,7 @@ type recipeAttributes struct {
 type recipeResourceModel struct {
 	Organization types.String `tfsdk:"organization"`
 	ID           types.Int64  `tfsdk:"id"`
+	TeamID       types.Int64  `tfsdk:"team_id"`
 	Name         types.String `tfsdk:"name"`
 	User         types.String `tfsdk:"user"`
 	Script       types.String `tfsdk:"script"`
@@ -57,9 +60,10 @@ func (r *recipeResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *recipeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a recipe (reusable shell script) within a Laravel Forge organization.",
+		MarkdownDescription: "Manages a reusable shell script in a Forge organization. Import with `organization/recipe_id` or `organization/recipe_id/team_id` if you know the original team.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
@@ -68,6 +72,10 @@ func (r *recipeResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				MarkdownDescription: "Numeric ID of the recipe.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
+			"team_id": schema.Int64Attribute{
+				MarkdownDescription: "Initial team to share this recipe with. Forge omits it on read. Supply the original ID on import if known. Omit this argument for later changes and manage shares with `laravelforge_org_team_recipe_share`.",
+				Optional:            true,
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Recipe name.",
@@ -78,13 +86,31 @@ func (r *recipeResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Required:            true,
 			},
 			"script": schema.StringAttribute{
-				MarkdownDescription: "Shell script executed by the recipe.",
+				MarkdownDescription: "Script executed by Forge. Its contents are stored in state.",
+				Sensitive:           true,
 				Required:            true,
 			},
 			"created_at": schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at": schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+}
+
+func (r *recipeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var prior, config recipeResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() || !prior.Organization.Equal(config.Organization) || config.TeamID.Equal(prior.TeamID) {
+		return
+	}
+	if config.TeamID.IsNull() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("team_id"), "Forgetting the initial recipe share", "The share will remain in Forge. Import it as laravelforge_org_team_recipe_share for ongoing management.")
+		return
+	}
+	resp.Diagnostics.AddAttributeError(path.Root("team_id"), "Initial recipe share cannot be edited", "Forge accepts team_id only when creating the recipe. Omit team_id and use laravelforge_org_team_recipe_share to add, import or remove a share. For an imported recipe, include a known original team ID in the import ID.")
 }
 
 func (r *recipeResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -100,39 +126,45 @@ func (r *recipeResource) Configure(_ context.Context, req resource.ConfigureRequ
 }
 
 func (r *recipeResource) basePath(m *recipeResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/recipes", m.Organization.ValueString())
+	return fmt.Sprintf("/api/orgs/%s/recipes", url.PathEscape(m.Organization.ValueString()))
 }
 
 func (r *recipeResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan recipeResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state recipeResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	body := map[string]any{
-		"name":   plan.Name.ValueString(),
-		"user":   plan.User.ValueString(),
-		"script": plan.Script.ValueString(),
+		"name":   state.Name.ValueString(),
+		"user":   state.User.ValueString(),
+		"script": state.Script.ValueString(),
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	if !state.TeamID.IsNull() && !state.TeamID.IsUnknown() {
+		body["team_id"] = state.TeamID.ValueInt64()
+	}
+	idStr, err := r.client.Write(ctx, "POST", r.basePath(&state), body, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge recipe", err.Error())
 		return
 	}
-	id, err := strconv.ParseInt(idStr, 10, 64)
+	id, err := orgNumericID(idStr)
 	if err != nil {
-		resp.Diagnostics.AddError("Unexpected recipe ID", fmt.Sprintf("Forge returned a non-numeric recipe ID %q: %s", idStr, err))
+		resp.Diagnostics.AddError("Unexpected recipe ID", err.Error())
 		return
 	}
-	plan.ID = types.Int64Value(id)
+	state.ID = types.Int64Value(id)
 
-	if err := r.readInto(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to read recipe after create", err.Error())
+	readErr := r.readInto(ctx, &state)
+	if retainAcceptedCreate(ctx, req, resp, state.ID, types.StringNull(), readErr, "") {
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if readErr != nil {
+		resp.Diagnostics.AddError("Unable to read recipe after create", readErr.Error())
+	}
 }
 
 func (r *recipeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -142,7 +174,11 @@ func (r *recipeResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	if err := r.readInto(ctx, &state); err != nil {
+	err := r.readInto(ctx, &state)
+	if retainPendingRead(ctx, req, resp, types.StringNull(), err) {
+		return
+	}
+	if err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -153,6 +189,10 @@ func (r *recipeResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
+func (m recipeResourceModel) mutableFields() map[string]attr.Value {
+	return map[string]attr.Value{"name": m.Name, "user": m.User, "script": m.Script}
+}
+
 func (r *recipeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan recipeResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -160,16 +200,23 @@ func (r *recipeResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	body := map[string]any{
-		"name":   plan.Name.ValueString(),
-		"user":   plan.User.ValueString(),
-		"script": plan.Script.ValueString(),
-	}
-
-	itemPath := fmt.Sprintf("%s/%d", r.basePath(&plan), plan.ID.ValueInt64())
-	if _, err := r.client.Write(ctx, "PUT", itemPath, body, nil); err != nil {
-		resp.Diagnostics.AddError("Unable to update Forge recipe", err.Error())
+	var prior recipeResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
 		return
+	}
+	// UpdateRecipeRequest is partial. A rename must not replay the script.
+	body, err := changedFields(plan.mutableFields(), prior.mutableFields())
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Forge recipe update", err.Error())
+		return
+	}
+	if len(body) != 0 {
+		itemPath := fmt.Sprintf("%s/%d", r.basePath(&plan), plan.ID.ValueInt64())
+		if _, err := r.client.Write(ctx, "PUT", itemPath, body, nil); err != nil {
+			resp.Diagnostics.AddError("Unable to update Forge recipe", err.Error())
+			return
+		}
 	}
 	if err := r.readInto(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("Unable to read recipe after update", err.Error())
@@ -185,25 +232,18 @@ func (r *recipeResource) Delete(ctx context.Context, req resource.DeleteRequest,
 		return
 	}
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.ID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := r.client.DeleteAndWait(ctx, itemPath); err != nil {
 		resp.Diagnostics.AddError("Unable to delete Forge recipe", err.Error())
 	}
 }
 
-// ImportState accepts "organization/recipe_id".
+// The optional third component restores the create-only team selection.
 func (r *recipeResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 2 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/recipe_id\".")
+	if strings.Count(req.ID, "/") == 2 {
+		importOrgIDs(ctx, req, resp, "id", "team_id")
 		return
 	}
-	recipeID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "recipe_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), recipeID)...)
+	importOrgIDs(ctx, req, resp, "id")
 }
 
 // readInto GETs the recipe identified by m and fills the computed fields. Recipes
@@ -211,8 +251,11 @@ func (r *recipeResource) ImportState(ctx context.Context, req resource.ImportSta
 func (r *recipeResource) readInto(ctx context.Context, m *recipeResourceModel) error {
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(m), m.ID.ValueInt64())
 	var a recipeAttributes
-	if _, err := r.client.Get(ctx, itemPath, &a); err != nil {
+	if err := readNumericItem(ctx, r.client, itemPath, m.ID, &a, "recipes"); err != nil {
 		return err
+	}
+	if a.Name == "" {
+		return fmt.Errorf("missing recipe name in Forge response")
 	}
 	m.Name = types.StringValue(a.Name)
 	m.User = types.StringValue(a.User)

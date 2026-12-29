@@ -2,17 +2,18 @@ package provider
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-// TestAccDaemonResource drives laravelforge_daemon through create → update →
-// import. The API group is "background-processes" (not "daemons"); processes is
-// updated in place via PUT while command/user/directory are replace-only.
+// TestAccDaemonResource drives laravelforge_daemon through create → replacement →
+// import. Forge uses the "background-processes" endpoint. The count is
+// a creation option, so a change must create a new process ID.
 func TestAccDaemonResource(t *testing.T) {
-	newMockForge(t, mockOpts{
-		typeName: "background-processes",
+	mock := newMockForge(t, mockOpts{
+		typeName: "backgroundProcesses",
 		defaults: map[string]any{
 			"status":     "running",
 			"created_at": "2026-06-07T00:00:00Z",
@@ -42,12 +43,12 @@ resource "laravelforge_daemon" "test" {
 					resource.TestCheckResourceAttr(rn, "command", "php artisan queue:work"),
 					resource.TestCheckResourceAttr(rn, "user", "forge"),
 					resource.TestCheckResourceAttr(rn, "processes", "1"),
-					resource.TestCheckResourceAttrSet(rn, "id"),
+					resource.TestCheckResourceAttr(rn, "id", "1"),
 				),
 			},
-			{ // update processes in place — daemon update is a PUT
+			{ // processes is not accepted by PUT
 				Config: cfg(3),
-				Check:  resource.TestCheckResourceAttr(rn, "processes", "3"),
+				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr(rn, "processes", "3"), resource.TestCheckResourceAttr(rn, "id", "2")),
 			},
 			{ // import: organization/server_id/daemon_id
 				ResourceName:      rn,
@@ -57,4 +58,11 @@ resource "laravelforge_daemon" "test" {
 			},
 		},
 	})
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	for _, request := range mock.requests {
+		if strings.HasPrefix(request, "PUT ") {
+			t.Errorf("unexpected in-place process count change: %s", request)
+		}
+	}
 }

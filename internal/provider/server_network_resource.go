@@ -2,10 +2,8 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -32,9 +30,10 @@ import (
 //     network is emptied when the resource is removed.
 
 var (
-	_ resource.Resource                = (*serverNetworkResource)(nil)
-	_ resource.ResourceWithConfigure   = (*serverNetworkResource)(nil)
-	_ resource.ResourceWithImportState = (*serverNetworkResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*serverNetworkResource)(nil)
+	_ resource.Resource                   = (*serverNetworkResource)(nil)
+	_ resource.ResourceWithConfigure      = (*serverNetworkResource)(nil)
+	_ resource.ResourceWithImportState    = (*serverNetworkResource)(nil)
 )
 
 // NewServerNetworkResource returns a new laravelforge_server_network resource.
@@ -64,14 +63,16 @@ func (r *serverNetworkResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *serverNetworkResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages the private-network membership of a Laravel Forge server: the set of other server IDs it can reach. Singleton per server.",
+		MarkdownDescription: "Manages the complete private network membership of a Forge server. An empty set or a destroy clears this server's membership. Import as `organization/server_id`.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server whose network membership is managed.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -82,6 +83,14 @@ func (r *serverNetworkResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 		},
+	}
+}
+
+func (r *serverNetworkResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config serverNetworkResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if !resp.Diagnostics.HasError() {
+		validateServerAssignmentIDs("servers", config.Servers, &resp.Diagnostics)
 	}
 }
 
@@ -98,14 +107,25 @@ func (r *serverNetworkResource) Configure(_ context.Context, req resource.Config
 }
 
 func (r *serverNetworkResource) networkPath(m *serverNetworkResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/network", m.Organization.ValueString(), m.ServerID.ValueInt64())
+	return fmt.Sprintf("/api/orgs/%s/servers/%d/network", url.PathEscape(m.Organization.ValueString()), m.ServerID.ValueInt64())
 }
 
 // writeMembership PUTs the desired set of member server IDs (flat body).
 func (r *serverNetworkResource) writeMembership(ctx context.Context, m *serverNetworkResourceModel, ids []int64) error {
 	body := map[string]any{"servers": ids}
-	_, err := r.client.Write(ctx, "PUT", r.networkPath(m), body, nil)
-	return err
+	if _, err := r.client.Write(ctx, "PUT", r.networkPath(m), body, nil); err != nil {
+		return err
+	}
+	expected, diags := types.SetValueFrom(ctx, types.Int64Type, ids)
+	if diags.HasError() {
+		return fmt.Errorf("invalid desired network membership")
+	}
+	return r.client.WaitFor(ctx, func() (bool, error) {
+		if err := r.readInto(ctx, m); err != nil {
+			return false, err
+		}
+		return expected.Equal(m.Servers), nil
+	})
 }
 
 func (r *serverNetworkResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -126,10 +146,6 @@ func (r *serverNetworkResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	if err := r.readInto(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to read server network after create", err.Error())
-		return
-	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -169,10 +185,6 @@ func (r *serverNetworkResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	if err := r.readInto(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to read server network after update", err.Error())
-		return
-	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -191,68 +203,69 @@ func (r *serverNetworkResource) Delete(ctx context.Context, req resource.DeleteR
 
 // ImportState accepts "organization/server_id".
 func (r *serverNetworkResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 2 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id\".")
-		return
-	}
-	serverID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
+	importOrgIDs(ctx, req, resp, "server_id")
 }
 
 // readInto GETs the network membership collection for m and fills m.Servers
 // with the member server IDs.
 func (r *serverNetworkResource) readInto(ctx context.Context, m *serverNetworkResourceModel) error {
-	members, err := r.client.List(ctx, r.networkPath(m))
+	members, err := readServerNetworkMembers(ctx, r.client, r.networkPath(m))
 	if err != nil {
 		return err
 	}
-	ids := make([]int64, 0, len(members))
-	for _, raw := range members {
-		var a serverNetworkMemberAttributes
-		if len(raw.Attributes) > 0 {
-			if err := json.Unmarshal(raw.Attributes, &a); err != nil {
-				return fmt.Errorf("decoding server network member attributes: %w", err)
-			}
-		}
-		if a.ID == 0 {
-			// Fall back to the resource-level string id when attributes are absent.
-			if parsed, perr := strconv.ParseInt(raw.ID, 10, 64); perr == nil {
-				a.ID = parsed
-			}
-		}
-		if a.ID != 0 {
-			ids = append(ids, a.ID)
-		}
-	}
-
-	set, diags := serverNetworkIDsToSet(ids)
-	if diags.HasError() {
-		return fmt.Errorf("building server network set: %s", diags.Errors())
-	}
-	m.Servers = set
+	m.Servers = members
 	return nil
 }
 
-// serverNetworkSetToIDs extracts the int64 server IDs from a types.Set.
-func serverNetworkSetToIDs(ctx context.Context, s types.Set) ([]int64, diag.Diagnostics) {
-	var ids []int64
-	if s.IsNull() || s.IsUnknown() {
-		return []int64{}, nil
+// Network responses contain ServerResource objects. Accept either form of
+// the identifier and fail closed on mismatches instead of dropping a member.
+func readServerNetworkMembers(ctx context.Context, c *client.Client, endpoint string) (types.Set, error) {
+	members, err := c.List(ctx, endpoint)
+	if err != nil {
+		return types.SetNull(types.Int64Type), err
 	}
-	diags := s.ElementsAs(ctx, &ids, false)
-	if ids == nil {
-		ids = []int64{}
+	seen := make(map[int64]bool, len(members))
+	ids := make([]int64, 0, len(members))
+	for _, raw := range members {
+		var a serverNetworkMemberAttributes
+		if err := raw.Decode(&a); err != nil {
+			return types.SetNull(types.Int64Type), err
+		}
+		if raw.ID != "" {
+			id, err := orgNumericID(raw.ID)
+			if err != nil || (a.ID != 0 && a.ID != id) {
+				return types.SetNull(types.Int64Type), fmt.Errorf("invalid or conflicting server network member IDs")
+			}
+			a.ID = id
+		}
+		if a.ID <= 0 {
+			return types.SetNull(types.Int64Type), fmt.Errorf("missing valid server network member ID")
+		}
+		if !seen[a.ID] {
+			seen[a.ID] = true
+			ids = append(ids, a.ID)
+		}
 	}
-	return ids, diags
+	set, diags := types.SetValueFrom(ctx, types.Int64Type, ids)
+	if diags.HasError() {
+		return types.SetNull(types.Int64Type), fmt.Errorf("invalid Forge network membership")
+	}
+	return set, nil
 }
 
-// serverNetworkIDsToSet builds a types.Set of int64 from a slice of server IDs.
-func serverNetworkIDsToSet(ids []int64) (types.Set, diag.Diagnostics) {
-	return types.SetValueFrom(context.Background(), types.Int64Type, ids)
+func serverNetworkSetToIDs(ctx context.Context, s types.Set) ([]int64, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if s.IsNull() || s.IsUnknown() {
+		diags.AddAttributeError(path.Root("servers"), "Missing network membership", "Provide a known set of server IDs. Use an empty set to remove all members.")
+		return nil, diags
+	}
+	ids := make([]int64, 0, len(s.Elements()))
+	diags.Append(s.ElementsAs(ctx, &ids, false)...)
+	for _, id := range ids {
+		if id <= 0 {
+			diags.AddAttributeError(path.Root("servers"), "Invalid network member", "Server IDs must be positive integers.")
+			break
+		}
+	}
+	return ids, diags
 }

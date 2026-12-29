@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -45,12 +46,12 @@ func (d *orgStorageProviderDataSource) Metadata(_ context.Context, req datasourc
 	resp.TypeName = req.ProviderTypeName + "_org_storage_provider"
 }
 
-func (d *orgStorageProviderDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgStorageProviderDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge organization storage provider by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization":   schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"id":             schema.Int64Attribute{MarkdownDescription: "Numeric ID of the storage provider.", Required: true},
+			"organization":   schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"id":             schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the storage provider.", Required: true},
 			"name":           schema.StringAttribute{MarkdownDescription: "Display name of the storage provider.", Computed: true},
 			"cloud_provider": schema.StringAttribute{MarkdownDescription: "Storage provider type (`s3`, `spaces`, `hetzner`, `ovh`, `scaleway`, `custom`).", Computed: true},
 			"provider_name":  schema.StringAttribute{MarkdownDescription: "Human-readable provider name (e.g. `Amazon S3`).", Computed: true},
@@ -64,6 +65,7 @@ func (d *orgStorageProviderDataSource) Schema(_ context.Context, _ datasource.Sc
 			"updated_at":     schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgStorageProviderDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -85,9 +87,9 @@ func (d *orgStorageProviderDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/storage-providers/%d", data.Organization.ValueString(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/storage-providers/%d", url.PathEscape(data.Organization.ValueString()), data.ID.ValueInt64())
 	var a orgStorageProviderAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge storage provider", err.Error())
 		return
 	}
