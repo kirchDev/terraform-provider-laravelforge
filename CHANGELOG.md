@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.4.0 (2026-12-29)
+
+## ⚠ BREAKING CHANGES
+
+- **provider:** expand Forge API coverage and protect sensitive state (#74, [9db04a2](https://github.com/kirchdev/terraform-provider-laravelforge/commit/9db04a22af32d8b329939331f197f11e62aafedc))
+
 ## [0.3.1](https://github.com/kirchDev/terraform-provider-laravelforge/compare/v0.3.0...v0.3.1) (2026-10-12)
 
 
