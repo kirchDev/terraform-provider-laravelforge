@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -42,17 +43,18 @@ func (d *serverLogDataSource) Metadata(_ context.Context, req datasource.Metadat
 	resp.TypeName = req.ProviderTypeName + "_server_log"
 }
 
-func (d *serverLogDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverLogDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the content of a single Laravel Forge server log by key.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Slug of the Forge organization that owns the server.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the log belongs to.", Required: true},
-			"key":          schema.StringAttribute{MarkdownDescription: "Key identifying the server log to fetch.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Slug of the Forge organization that owns the server.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the log belongs to.", Required: true},
+			"key":          schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Key identifying the server log to fetch.", Required: true},
 			"id":           schema.StringAttribute{MarkdownDescription: "Resource-level identifier of the server log.", Computed: true},
-			"content":      schema.StringAttribute{MarkdownDescription: "Content of the server log.", Computed: true},
+			"content":      schema.StringAttribute{Sensitive: true, MarkdownDescription: "Content of the server log.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverLogDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -74,7 +76,7 @@ func (d *serverLogDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/logs/%s", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.Key.ValueString())
+	path := serverPath(data.Organization, data.ServerID) + "/logs/" + url.PathEscape(data.Key.ValueString())
 	var a serverLogAttributes
 	id, err := d.client.Get(ctx, path, &a)
 	if err != nil {

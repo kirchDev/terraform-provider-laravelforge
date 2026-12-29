@@ -3,6 +3,8 @@
 # so reformatting them only creates churn that the next generation undoes.
 #
 #   docs/        -> rendered by tfplugindocs (`make docs`)
-#   CHANGELOG.md -> maintained by release-please
+#   API-COVERAGE.md -> rendered from Forge OpenAPI (go run ./internal/apigen)
+#   CHANGELOG.md -> maintained by bumpthis
 docs/
+API-COVERAGE.md
 CHANGELOG.md

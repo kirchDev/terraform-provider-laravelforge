@@ -52,22 +52,23 @@ func (d *redirectRuleDataSource) Metadata(_ context.Context, req datasource.Meta
 	resp.TypeName = req.ProviderTypeName + "_redirect_rule"
 }
 
-func (d *redirectRuleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *redirectRuleDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single redirect rule by ID on a Laravel Forge site.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site the redirect rule belongs to.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the redirect rule.", Required: true},
-			"from":         schema.StringAttribute{MarkdownDescription: "Source URL path.", Computed: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site the redirect rule belongs to.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the redirect rule.", Required: true},
+			"from":         schema.StringAttribute{MarkdownDescription: "Source URL path or Nginx pattern.", Computed: true},
 			"to":           schema.StringAttribute{MarkdownDescription: "Destination URL path.", Computed: true},
-			"type":         schema.StringAttribute{MarkdownDescription: "Redirect type (`redirect` or `permanent`).", Computed: true},
+			"type":         schema.StringAttribute{MarkdownDescription: "HTTP redirect behavior, `redirect` (302) or `permanent` (301).", Computed: true},
 			"status":       schema.StringAttribute{MarkdownDescription: "Provisioning status (`installing`, `installed`, or `removing`).", Computed: true},
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *redirectRuleDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -90,10 +91,9 @@ func (d *redirectRuleDataSource) Read(ctx context.Context, req datasource.ReadRe
 	}
 
 	// Redirect rules are site-scoped on both list and single read (links.self).
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/redirect-rules/%d",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("%s/redirect-rules/%d", siteWritePath(data.Organization, data.ServerID, data.SiteID), data.ID.ValueInt64())
 	var a redirectRuleAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge redirect rule", err.Error())
 		return
 	}

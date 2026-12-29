@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -39,19 +40,20 @@ func (d *recipeDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 	resp.TypeName = req.ProviderTypeName + "_recipe"
 }
 
-func (d *recipeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *recipeDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge recipe by ID within an organization.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the recipe.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the recipe.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Recipe name.", Computed: true},
 			"user":         schema.StringAttribute{MarkdownDescription: "User the recipe runs as (`root` or `forge`).", Computed: true},
-			"script":       schema.StringAttribute{MarkdownDescription: "Shell script executed by the recipe.", Computed: true},
+			"script":       schema.StringAttribute{MarkdownDescription: "Script executed by Forge. Its contents are stored in state.", Computed: true, Sensitive: true},
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *recipeDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -73,9 +75,9 @@ func (d *recipeDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/recipes/%d", data.Organization.ValueString(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/recipes/%d", url.PathEscape(data.Organization.ValueString()), data.ID.ValueInt64())
 	var a recipeAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge recipe", err.Error())
 		return
 	}

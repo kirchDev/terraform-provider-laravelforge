@@ -27,8 +27,9 @@ type webhookDataSource struct {
 
 // webhookAttributes mirrors the JSON:API "attributes" of a site webhook.
 type webhookAttributes struct {
-	URL       string `json:"url"`
-	CreatedAt string `json:"created_at"`
+	URL       string  `json:"url"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt *string `json:"updated_at"`
 }
 
 type webhookDataSourceModel struct {
@@ -38,24 +39,27 @@ type webhookDataSourceModel struct {
 	ID           types.Int64  `tfsdk:"id"`
 	URL          types.String `tfsdk:"url"`
 	CreatedAt    types.String `tfsdk:"created_at"`
+	UpdatedAt    types.String `tfsdk:"updated_at"`
 }
 
 func (d *webhookDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_webhook"
 }
 
-func (d *webhookDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *webhookDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge site deployment webhook by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site the webhook belongs to.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the webhook.", Required: true},
-			"url":          schema.StringAttribute{MarkdownDescription: "URL the webhook posts to on deployment.", Computed: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server the site belongs to.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site the webhook belongs to.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the webhook.", Required: true},
+			"url":          schema.StringAttribute{Sensitive: true, MarkdownDescription: "URL the webhook posts to on deployment.", Computed: true},
+			"updated_at":   schema.StringAttribute{Computed: true, MarkdownDescription: "Last update timestamp."},
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *webhookDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -77,16 +81,16 @@ func (d *webhookDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/webhooks/%d",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("%s/webhooks/%d", siteWritePath(data.Organization, data.ServerID, data.SiteID), data.ID.ValueInt64())
 	var a webhookAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge webhook", err.Error())
 		return
 	}
 
 	data.URL = types.StringValue(a.URL)
 	data.CreatedAt = types.StringValue(a.CreatedAt)
+	data.UpdatedAt = types.StringPointerValue(a.UpdatedAt)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

@@ -44,17 +44,18 @@ func (d *providerRegionDataSource) Metadata(_ context.Context, req datasource.Me
 	resp.TypeName = req.ProviderTypeName + "_provider_region"
 }
 
-func (d *providerRegionDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *providerRegionDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge provider region by ID. Regions are scoped to a server provider (e.g. DigitalOcean, AWS), not to an organization.",
 		Attributes: map[string]schema.Attribute{
-			"provider_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server provider that offers the region (Forge API `provider` path segment; `provider` is reserved in HCL).", Required: true},
-			"id":             schema.Int64Attribute{MarkdownDescription: "Numeric ID of the provider region.", Required: true},
+			"provider_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server provider that offers the region (Forge API `provider` path segment; `provider` is reserved in HCL).", Required: true},
+			"id":             schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the provider region.", Required: true},
 			"name":           schema.StringAttribute{MarkdownDescription: "Human-readable region name (e.g. `Amsterdam 2`).", Computed: true},
 			"code":           schema.StringAttribute{MarkdownDescription: "Region code used when provisioning (e.g. `ams2`).", Computed: true},
 			"alternate_code": schema.StringAttribute{MarkdownDescription: "Alternate region code, if the provider exposes one.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *providerRegionDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -80,7 +81,7 @@ func (d *providerRegionDataSource) Read(ctx context.Context, req datasource.Read
 	// org-scoped: /api/providers/{provider}/regions/{providerRegion}.
 	path := fmt.Sprintf("/api/providers/%d/regions/%d", data.ProviderID.ValueInt64(), data.ID.ValueInt64())
 	var a regionAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge provider region", err.Error())
 		return
 	}

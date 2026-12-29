@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -38,16 +39,17 @@ func (d *serverPHPCLIConfigDataSource) Metadata(_ context.Context, req datasourc
 	resp.TypeName = req.ProviderTypeName + "_server_php_cli_config"
 }
 
-func (d *serverPHPCLIConfigDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverPHPCLIConfigDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the php.ini CLI configuration for a given PHP version on a Laravel Forge server.",
 		Attributes: map[string]schema.Attribute{
-			"organization":  schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":     schema.Int64Attribute{MarkdownDescription: "ID of the server.", Required: true},
-			"php_version":   schema.Int64Attribute{MarkdownDescription: "ID of the PHP version whose CLI config is fetched.", Required: true},
-			"configuration": schema.StringAttribute{MarkdownDescription: "php.ini CLI configuration as reported by Forge.", Computed: true},
+			"organization":  schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":     schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server.", Required: true},
+			"php_version":   schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the PHP version whose CLI config is fetched.", Required: true},
+			"configuration": schema.StringAttribute{Sensitive: true, MarkdownDescription: "php.ini CLI configuration as reported by Forge.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverPHPCLIConfigDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -69,15 +71,15 @@ func (d *serverPHPCLIConfigDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/php/versions/%d/configs/cli",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.PHPVersion.ValueInt64())
-	var a serverPHPCLIConfigAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	endpoint := fmt.Sprintf("/api/orgs/%s/servers/%d/php/versions/%d/configs/cli",
+		url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.PHPVersion.ValueInt64())
+	actual, err := readServerPHPConfiguration(ctx, d.client, endpoint, types.StringNull())
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge PHP CLI config", err.Error())
 		return
 	}
 
-	data.Configuration = types.StringValue(a.Configuration)
+	data.Configuration = actual
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

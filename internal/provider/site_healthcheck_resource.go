@@ -3,8 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -17,14 +15,9 @@ import (
 	"github.com/kirchDev/terraform-provider-laravelforge/internal/client"
 )
 
-// --- Singleton-resource pattern. The healthcheck endpoint config is a single
-// object hanging off a site: GET show + PUT update only (no create/list/delete
-// endpoints). So identity is the parent ids (organization/server_id/site_id),
-// there is no own "id" attribute, Create == Update == PUT, and Delete is a
-// no-op (PUT a null endpoint to clear it). ---
-
 var (
 	_ resource.Resource                = (*siteHealthcheckResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*siteHealthcheckResource)(nil)
 	_ resource.ResourceWithConfigure   = (*siteHealthcheckResource)(nil)
 	_ resource.ResourceWithImportState = (*siteHealthcheckResource)(nil)
 )
@@ -49,6 +42,7 @@ type siteHealthcheckResourceModel struct {
 	ServerID            types.Int64  `tfsdk:"server_id"`
 	SiteID              types.Int64  `tfsdk:"site_id"`
 	HealthcheckEndpoint types.String `tfsdk:"healthcheck_endpoint"`
+	ClearOnDestroy      types.Bool   `tfsdk:"clear_on_destroy"`
 }
 
 func (r *siteHealthcheckResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -57,30 +51,48 @@ func (r *siteHealthcheckResource) Metadata(_ context.Context, req resource.Metad
 
 func (r *siteHealthcheckResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages the healthcheck endpoint configuration for a Laravel Forge site (singleton).",
+		MarkdownDescription: "Manages the healthcheck endpoint for one site. Omit the endpoint to keep its current value. Import with `organization/server_id/site_id`.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the site belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the site whose healthcheck endpoint is managed.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
-			"healthcheck_endpoint": schema.StringAttribute{
+			"clear_on_destroy": schema.BoolAttribute{
+				MarkdownDescription: "Clear the endpoint on destroy. Defaults to true for an explicitly configured endpoint and false when omitted or imported.",
+				Optional:            true, Computed: true,
+			},
+			"healthcheck_endpoint": schema.StringAttribute{Sensitive: true,
 				MarkdownDescription: "The endpoint / URL used to perform healthchecks (e.g. `https://my-app.com/up`).",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 		},
+	}
+}
+
+func (r *siteHealthcheckResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var config siteHealthcheckResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if !resp.Diagnostics.HasError() && config.ClearOnDestroy.IsNull() && !config.HealthcheckEndpoint.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("clear_on_destroy"), !config.HealthcheckEndpoint.IsNull())...)
 	}
 }
 
@@ -97,7 +109,7 @@ func (r *siteHealthcheckResource) Configure(_ context.Context, req resource.Conf
 }
 
 func (r *siteHealthcheckResource) healthcheckPath(m *siteHealthcheckResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/healthcheck", m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+	return siteWritePath(m.Organization, m.ServerID, m.SiteID) + "/healthcheck"
 }
 
 // write PUTs the (flat) healthcheck endpoint body. The PUT returns 204 No
@@ -120,9 +132,16 @@ func (r *siteHealthcheckResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
-	if err := r.write(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to set Forge site healthcheck endpoint", err.Error())
+	var endpoint types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("healthcheck_endpoint"), &endpoint)...)
+	if resp.Diagnostics.HasError() {
 		return
+	}
+	if configured(endpoint) {
+		if err := r.write(ctx, &plan); err != nil {
+			resp.Diagnostics.AddError("Unable to set Forge site healthcheck endpoint", err.Error())
+			return
+		}
 	}
 	if err := r.readInto(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("Unable to read healthcheck endpoint after create", err.Error())
@@ -138,6 +157,10 @@ func (r *siteHealthcheckResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
+	if state.ClearOnDestroy.IsNull() {
+		// Preserve the original destroy behavior for existing resources.
+		state.ClearOnDestroy = types.BoolValue(true)
+	}
 	if err := r.readInto(ctx, &state); err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
@@ -156,9 +179,16 @@ func (r *siteHealthcheckResource) Update(ctx context.Context, req resource.Updat
 		return
 	}
 
-	if err := r.write(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to update Forge site healthcheck endpoint", err.Error())
+	var endpoint types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("healthcheck_endpoint"), &endpoint)...)
+	if resp.Diagnostics.HasError() {
 		return
+	}
+	if configured(endpoint) {
+		if err := r.write(ctx, &plan); err != nil {
+			resp.Diagnostics.AddError("Unable to update Forge site healthcheck endpoint", err.Error())
+			return
+		}
 	}
 	if err := r.readInto(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("Unable to read healthcheck endpoint after update", err.Error())
@@ -175,6 +205,9 @@ func (r *siteHealthcheckResource) Delete(ctx context.Context, req resource.Delet
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if configured(state.ClearOnDestroy) && !state.ClearOnDestroy.ValueBool() {
+		return
+	}
 	state.HealthcheckEndpoint = types.StringNull()
 	if err := r.write(ctx, &state); err != nil && !client.NotFound(err) {
 		resp.Diagnostics.AddError("Unable to clear Forge site healthcheck endpoint", err.Error())
@@ -183,20 +216,10 @@ func (r *siteHealthcheckResource) Delete(ctx context.Context, req resource.Delet
 
 // ImportState accepts "organization/server_id/site_id".
 func (r *siteHealthcheckResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id\".")
-		return
+	importOrgIDs(ctx, req, resp, "server_id", "site_id")
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("clear_on_destroy"), false)...)
 	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and site_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
 }
 
 // readInto GETs the site's healthcheck endpoint and fills the model.

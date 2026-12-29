@@ -3,7 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"net/url"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -21,6 +21,7 @@ var (
 	_ resource.Resource                = (*serverSSHKeyResource)(nil)
 	_ resource.ResourceWithConfigure   = (*serverSSHKeyResource)(nil)
 	_ resource.ResourceWithImportState = (*serverSSHKeyResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*serverSSHKeyResource)(nil)
 )
 
 // NewServerSSHKeyResource returns a new laravelforge_server_ssh_key resource.
@@ -37,9 +38,19 @@ type serverSSHKeyResource struct {
 // returned by reads, so it is absent here.
 type serverSSHKeyAttributes struct {
 	Name      string `json:"name"`
+	User      string `json:"user"`
 	Username  string `json:"username"`
+	CreatedBy *int64 `json:"created_by"`
+	UpdatedAt string `json:"updated_at"`
 	Status    string `json:"status"`
 	CreatedAt string `json:"created_at"`
+}
+
+func (a serverSSHKeyAttributes) systemUser() string {
+	if a.User != "" {
+		return a.User
+	}
+	return a.Username
 }
 
 type serverSSHKeyResourceModel struct {
@@ -47,10 +58,13 @@ type serverSSHKeyResourceModel struct {
 	ServerID     types.Int64  `tfsdk:"server_id"`
 	ID           types.Int64  `tfsdk:"id"`
 	Name         types.String `tfsdk:"name"`
+	User         types.String `tfsdk:"user"`
 	Username     types.String `tfsdk:"username"`
 	PublicKey    types.String `tfsdk:"public_key"`
 	Status       types.String `tfsdk:"status"`
 	CreatedAt    types.String `tfsdk:"created_at"`
+	CreatedBy    types.Int64  `tfsdk:"created_by"`
+	UpdatedAt    types.String `tfsdk:"updated_at"`
 }
 
 func (r *serverSSHKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -59,14 +73,16 @@ func (r *serverSSHKeyResource) Metadata(_ context.Context, req resource.Metadata
 
 func (r *serverSSHKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages an SSH key authorized on a Laravel Forge server. SSH keys are immutable: any change forces replacement (the Forge API offers no update endpoint).",
+		MarkdownDescription: "Manages an SSH key authorized on a Laravel Forge server. The key and system user are immutable. Import as `organization/server_id/id`. Forge does not return the public key. Supplying it for the first time on an imported key records the value locally without reinstalling it.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server to add the SSH key to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -81,19 +97,85 @@ func (r *serverSSHKeyResource) Schema(_ context.Context, _ resource.SchemaReques
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
+			"user": schema.StringAttribute{
+				MarkdownDescription: "System user for the SSH key. Defaults to `forge` at creation.",
+				Optional:            true, Computed: true,
+			},
 			"username": schema.StringAttribute{
-				MarkdownDescription: "System user the key is installed for (e.g. `forge`).",
-				Required:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Legacy alias of `user`. Both fields expose the same system user.",
+				Optional:            true, Computed: true,
+				DeprecationMessage: "Use user for the SSH key's system account.",
 			},
 			"public_key": schema.StringAttribute{
-				MarkdownDescription: "The public key contents. Write-only on create; not returned by the API on read.",
-				Required:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Public SSH key required when creating or replacing the key. Forge never returns the public key.",
+				Optional:            true, Computed: true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"status":     schema.StringAttribute{MarkdownDescription: "Installation status.", Computed: true},
+			"created_by": schema.Int64Attribute{MarkdownDescription: "Forge user ID of the key creator, when available.", Computed: true},
+			"updated_at": schema.StringAttribute{MarkdownDescription: "Time the key was last updated.", Computed: true},
 			"created_at": schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 		},
+	}
+}
+
+// Both HCL names describe the same immutable field. Moving from username to
+// user with the same value must not uninstall an existing key.
+func (r *serverSSHKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var config, state, plan serverSSHKeyResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	creating := req.State.Raw.IsNull()
+	if !creating {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !config.User.IsNull() && !config.Username.IsNull() && !config.User.IsUnknown() && !config.Username.IsUnknown() && !config.User.Equal(config.Username) {
+		resp.Diagnostics.AddAttributeError(path.Root("user"), "Conflicting SSH users", "Configure user or username, or use the same value for both.")
+		return
+	}
+	prior := state.User
+	if prior.IsNull() {
+		prior = state.Username
+	}
+	desired := config.User
+	if desired.IsNull() {
+		desired = config.Username
+	}
+	if desired.IsNull() {
+		desired = prior
+	}
+	if desired.IsNull() {
+		desired = types.StringValue("forge")
+	}
+	if !desired.IsUnknown() && strings.TrimSpace(desired.ValueString()) == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("user"), "Missing SSH user", "Choose a system user or omit user to use Forge's default.")
+		return
+	}
+	// Only fill the missing alias. A configured value may still be unknown
+	// when its counterpart already has a known value.
+	if config.User.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("user"), desired)...)
+	}
+	if config.Username.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("username"), desired)...)
+	}
+	if !creating {
+		if !prior.IsNull() && !prior.Equal(desired) {
+			resp.RequiresReplace = append(resp.RequiresReplace, path.Root("user"))
+		}
+		if !state.PublicKey.IsNull() && !config.PublicKey.IsNull() && !config.PublicKey.Equal(state.PublicKey) {
+			resp.RequiresReplace = append(resp.RequiresReplace, path.Root("public_key"))
+		}
+		creating = len(resp.RequiresReplace) > 0 || !plan.Organization.Equal(state.Organization) || !plan.ServerID.Equal(state.ServerID) || !plan.Name.Equal(state.Name)
+	}
+	if creating && !config.PublicKey.IsUnknown() && strings.TrimSpace(config.PublicKey.ValueString()) == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("public_key"), "Missing SSH public key", "Provide a public key to create or replace this SSH key.")
 	}
 }
 
@@ -110,7 +192,7 @@ func (r *serverSSHKeyResource) Configure(_ context.Context, req resource.Configu
 }
 
 func (r *serverSSHKeyResource) basePath(m *serverSSHKeyResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/ssh-keys", m.Organization.ValueString(), m.ServerID.ValueInt64())
+	return fmt.Sprintf("/api/orgs/%s/servers/%d/ssh-keys", url.PathEscape(m.Organization.ValueString()), m.ServerID.ValueInt64())
 }
 
 func (r *serverSSHKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -120,25 +202,46 @@ func (r *serverSSHKeyResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
+	if plan.PublicKey.IsUnknown() || strings.TrimSpace(plan.PublicKey.ValueString()) == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("public_key"), "Missing SSH public key", "Provide a public key before applying.")
+		return
+	}
+	user := plan.User
+	if user.IsNull() || user.IsUnknown() {
+		user = plan.Username
+	}
+	if user.IsNull() || user.IsUnknown() {
+		user = types.StringValue("forge")
+	}
 	body := map[string]any{
-		"name":     plan.Name.ValueString(),
-		"username": plan.Username.ValueString(),
-		"key":      plan.PublicKey.ValueString(),
+		"name": plan.Name.ValueString(),
+		"user": user.ValueString(),
+		"key":  plan.PublicKey.ValueString(),
 	}
 
-	idStr, err := r.client.Write(ctx, "POST", r.basePath(&plan), body, nil)
+	idStr, err := r.client.CreateAndFind(ctx, r.basePath(&plan), body, func(item client.RawResource) (bool, error) {
+		var a serverSSHKeyAttributes
+		if err := item.Decode(&a); err != nil {
+			return false, err
+		}
+		return a.Name == plan.Name.ValueString() && a.systemUser() == user.ValueString(), nil
+	})
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create Forge SSH key", err.Error())
 		return
 	}
-	id, err := strconv.ParseInt(idStr, 10, 64)
-	if err != nil {
-		resp.Diagnostics.AddError("Unexpected SSH key ID", fmt.Sprintf("Forge returned a non-numeric SSH key ID %q: %s", idStr, err))
+	id, err := orgNumericID(idStr)
+	if err != nil || id <= 0 {
+		resp.Diagnostics.AddError("Unexpected SSH key ID", "Forge did not return a positive integer ID. Check Forge before retrying.")
 		return
 	}
 	plan.ID = types.Int64Value(id)
 
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := waitForServerItem(ctx, r.client, &plan.Status, func() error { return r.readInto(ctx, &plan) }); err != nil {
+		if retainAcceptedCreate(ctx, req, resp, plan.ID, plan.Status, err, "") {
+			return
+		}
+		preserveServerItem(ctx, resp, plan.Organization, plan.ServerID, plan.ID)
 		resp.Diagnostics.AddError("Unable to read SSH key after create", err.Error())
 		return
 	}
@@ -152,7 +255,11 @@ func (r *serverSSHKeyResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	if err := r.readInto(ctx, &state); err != nil {
+	err := r.readInto(ctx, &state)
+	if retainCheckedRead(ctx, req, resp, state.Name.ValueString() != "" && state.User.ValueString() != "", state.Status, err) {
+		return
+	}
+	if err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -163,14 +270,16 @@ func (r *serverSSHKeyResource) Read(ctx context.Context, req resource.ReadReques
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// Update can never run: every writable attribute is RequiresReplace and the
-// Forge API exposes no update method for SSH keys (the item route supports only
-// GET, HEAD, DELETE). It exists solely to satisfy the resource.Resource
-// interface.
+// The API has no update endpoint. Recording a public key after import or
+// adopting the new argument name is a local state change.
 func (r *serverSSHKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan serverSSHKeyResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.readInto(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Unable to read Forge SSH key", err.Error())
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -183,7 +292,7 @@ func (r *serverSSHKeyResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.ID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := r.client.DeleteAndWait(ctx, itemPath); err != nil {
 		resp.Diagnostics.AddError("Unable to delete Forge SSH key", err.Error())
 	}
 }
@@ -191,20 +300,7 @@ func (r *serverSSHKeyResource) Delete(ctx context.Context, req resource.DeleteRe
 // ImportState accepts "organization/server_id/id". public_key is not stored by
 // Forge, so an imported key has a null public_key until the config supplies one.
 func (r *serverSSHKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	keyID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), keyID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "id")
 }
 
 // readInto GETs the SSH key identified by m and fills the computed fields. The
@@ -214,11 +310,14 @@ func (r *serverSSHKeyResource) ImportState(ctx context.Context, req resource.Imp
 func (r *serverSSHKeyResource) readInto(ctx context.Context, m *serverSSHKeyResourceModel) error {
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(m), m.ID.ValueInt64())
 	var a serverSSHKeyAttributes
-	if _, err := r.client.Get(ctx, itemPath, &a); err != nil {
+	if err := readNumericItem(ctx, r.client, itemPath, m.ID, &a, "keys"); err != nil {
 		return err
 	}
 	m.Name = types.StringValue(a.Name)
-	m.Username = types.StringValue(a.Username)
+	m.User = types.StringValue(a.systemUser())
+	m.Username = m.User
+	m.CreatedBy = types.Int64PointerValue(a.CreatedBy)
+	m.UpdatedAt = types.StringValue(a.UpdatedAt)
 	m.Status = types.StringValue(a.Status)
 	m.CreatedAt = types.StringValue(a.CreatedAt)
 	return nil

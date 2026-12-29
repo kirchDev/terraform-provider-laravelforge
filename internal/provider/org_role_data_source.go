@@ -29,6 +29,7 @@ type orgRoleDataSourceModel struct {
 	Organization types.String `tfsdk:"organization"`
 	ID           types.String `tfsdk:"id"`
 	Name         types.String `tfsdk:"name"`
+	Permissions  types.Set    `tfsdk:"permissions"`
 	CreatedAt    types.String `tfsdk:"created_at"`
 	UpdatedAt    types.String `tfsdk:"updated_at"`
 }
@@ -37,17 +38,19 @@ func (d *orgRoleDataSource) Metadata(_ context.Context, req datasource.MetadataR
 	resp.TypeName = req.ProviderTypeName + "_org_role"
 }
 
-func (d *orgRoleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgRoleDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single custom role within a Laravel Forge organization by ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"id":           schema.StringAttribute{MarkdownDescription: "ID of the role.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"id":           schema.StringAttribute{Validators: numericStringIDValidators(), MarkdownDescription: "ID of the role.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Role name.", Computed: true},
+			"permissions":  schema.SetAttribute{MarkdownDescription: "Permission names assigned to this custom role.", ElementType: types.StringType, Computed: true},
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgRoleDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -69,16 +72,13 @@ func (d *orgRoleDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/roles/%s", data.Organization.ValueString(), data.ID.ValueString())
-	var a orgRoleAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	r := orgRoleResource{client: d.client}
+	role := orgRoleResourceModel{Organization: data.Organization, ID: data.ID}
+	if err := r.readInto(ctx, &role); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge role", err.Error())
 		return
 	}
-
-	data.Name = types.StringValue(a.Name)
-	data.CreatedAt = types.StringPointerValue(a.CreatedAt)
-	data.UpdatedAt = types.StringPointerValue(a.UpdatedAt)
-
+	data.Name, data.Permissions = role.Name, role.Permissions
+	data.CreatedAt, data.UpdatedAt = role.CreatedAt, role.UpdatedAt
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

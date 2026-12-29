@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -43,16 +44,17 @@ func (d *siteApplicationLogDataSource) Metadata(_ context.Context, req datasourc
 	resp.TypeName = req.ProviderTypeName + "_site_application_log"
 }
 
-func (d *siteApplicationLogDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteApplicationLogDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the application log content for a Laravel Forge site.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site.", Required: true},
-			"content":      schema.StringAttribute{MarkdownDescription: "The content of the application log.", Computed: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site.", Required: true},
+			"content":      schema.StringAttribute{Sensitive: true, MarkdownDescription: "The content of the application log.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteApplicationLogDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -74,7 +76,7 @@ func (d *siteApplicationLogDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/logs/application", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/logs/application", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
 	var a siteApplicationLogAttributes
 	if _, err := d.client.Get(ctx, path, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge site application log", err.Error())

@@ -37,17 +37,18 @@ func (d *siteDomainNginxDataSource) Metadata(_ context.Context, req datasource.M
 	resp.TypeName = req.ProviderTypeName + "_site_domain_nginx"
 }
 
-func (d *siteDomainNginxDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteDomainNginxDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the per-domain nginx configuration block for a Laravel Forge site domain record.",
 		Attributes: map[string]schema.Attribute{
-			"organization":     schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":        schema.Int64Attribute{MarkdownDescription: "ID of the server the site belongs to.", Required: true},
-			"site_id":          schema.Int64Attribute{MarkdownDescription: "ID of the site the domain record belongs to.", Required: true},
-			"domain_record_id": schema.Int64Attribute{MarkdownDescription: "ID of the domain record whose nginx config this reads.", Required: true},
-			"content":          schema.StringAttribute{MarkdownDescription: "Current nginx configuration content as reported by Forge.", Computed: true},
+			"organization":     schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":        schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the site belongs to.", Required: true},
+			"site_id":          schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the site the domain record belongs to.", Required: true},
+			"domain_record_id": schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the domain record whose nginx config this reads.", Required: true},
+			"content":          schema.StringAttribute{MarkdownDescription: "Current nginx configuration content as reported by Forge. Sensitive values are stored in Terraform state.", Sensitive: true, Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteDomainNginxDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -69,10 +70,7 @@ func (d *siteDomainNginxDataSource) Read(ctx context.Context, req datasource.Rea
 		return
 	}
 
-	path := fmt.Sprintf(
-		"/api/orgs/%s/servers/%d/sites/%d/domains/%d/nginx",
-		data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64(), data.DomainRecordID.ValueInt64(),
-	)
+	path := fmt.Sprintf("%s/domains/%d/nginx", siteWritePath(data.Organization, data.ServerID, data.SiteID), data.DomainRecordID.ValueInt64())
 	var a siteDomainNginxAttributes
 	if _, err := d.client.Get(ctx, path, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge domain nginx config", err.Error())
