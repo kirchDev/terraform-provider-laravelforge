@@ -1,8 +1,8 @@
 <div align="center">
 
-# 🛠️ terraform-provider-laravelforge
+# 🏗️ terraform-provider-laravelforge
 
-**Manage your entire [Laravel Forge](https://forge.laravel.com) estate as code — servers, sites, databases, daemons, SSL & more, reconciled by OpenTofu**
+**Manage [Laravel Forge](https://forge.laravel.com) servers, sites and services with OpenTofu or Terraform**
 
 [![Release](https://img.shields.io/github/v/release/kirchDev/terraform-provider-laravelforge?style=flat-square&label=release&color=10b981)](https://github.com/kirchDev/terraform-provider-laravelforge/releases/latest)
 [![OpenTofu Registry](https://img.shields.io/badge/opentofu-kirchdev%2Flaravelforge-FFDA18?style=flat-square&logo=opentofu&logoColor=black)](https://search.opentofu.org/provider/kirchdev/laravelforge/latest)
@@ -17,82 +17,62 @@
 ```hcl
 resource "laravelforge_site" "app" {
   organization = "your-org"
-  server_id    = laravelforge_server.web.id
+  server_id    = 123456
   type         = "php"
   name         = "app.example.com"
 }
 ```
 
-That's it. Servers, sites, databases, daemons and SSL declared in HCL and reconciled by OpenTofu — not clicked together in a dashboard.
+That's it. Replace the organization and server ID to declare a PHP site on an existing Forge server.
 
 > [!IMPORTANT]
-> **Pre-1.0 / beta.** Built against the new org-scoped Forge JSON:API. Reads are verified against the live API; **writes (create/update/delete) are exercised by mock acceptance tests but not yet verified against the *live* API**, and only scalar attributes are mapped — pin an exact version and test before relying on it.
+> **Pre-1.0.** Review the [migration guide](MIGRATION.md) before upgrading. Some existing outputs now carry sensitive values. This branch includes features beyond the last release. Write operations are exercised against offline mocks. Review each plan before applying it to real infrastructure.
 
 ## 📦 Install & run
+
+Start with a read-only lookup. The example pins a [released version](https://github.com/kirchDev/terraform-provider-laravelforge/releases/tag/v0.3.1) that supports this lookup. For newer resources, pin the release that contains them.
 
 ```hcl
 terraform {
   required_providers {
     laravelforge = {
       source  = "kirchdev/laravelforge"
-      version = "~> 0.1"
+      version = "= 0.3.1"
     }
   }
 }
 
-provider "laravelforge" {
-  token = var.forge_token # or set FORGE_TOKEN
-}
+provider "laravelforge" {}
 
-resource "laravelforge_site" "app" {
-  organization = "your-org"
-  server_id    = data.laravelforge_server.web.id
-  type         = "php"
-  name         = "app.example.com"
-  php_version  = "php82"
-}
+data "laravelforge_current_user" "me" {}
 ```
 
+Supply a [Forge API token](https://laravel.com/forge/docs/api-reference/introduction) through `FORGE_TOKEN`, then run the following commands. Terraform users can substitute `terraform` for `tofu`.
+
 ```bash
-export FORGE_TOKEN="forge_xxx"   # Forge → Account → API
+tofu init
 tofu plan
 ```
 
 ## ✨ Features
 
-- **🏗️ Forge as code** — servers, sites, databases, daemons, scheduled jobs, SSL and more in HCL.
-- **🧩 Full API coverage** — ~57 resources + ~83 data sources across essentially every manageable Forge entity.
-- **🚀 OpenTofu & Terraform** — published as `kirchdev/laravelforge` on both registries.
-- **🔐 Simple auth** — one Forge token via `token` or `FORGE_TOKEN`.
-- **⚡ Modern stack** — `terraform-plugin-framework`; docs generated from the schema.
+- **🏗️ Provision infrastructure** — configure cloud or custom servers, PHP, databases, networking and backup schedules.
+- **🚀 Deploy applications** — manage sites, Git settings, release retention, load balancing, background processes and scheduled jobs.
+- **🔐 Control access** — manage teams, role assignments, site credentials and domain certificates. Use write-only arguments where supported.
+- **🔍 Inspect an estate** — query paginated inventories with supported filters and relationship includes. Read deployment, command and job output without starting work.
 
-## 🗺️ Coverage
+## 🗄️ Provider schema
 
-~57 resources + ~83 data sources covering essentially every manageable Forge entity (pure actions like reboot / restart / deploy-trigger are intentionally excluded).
+The [API coverage inventory](API-COVERAGE.md) maps each documented Forge operation to its provider pages, permissions and fields. This branch contains [64 resources](docs/resources/) and [148 data sources](docs/data-sources/), including compatibility aliases and 55 collection queries. One-off actions such as restarting a server remain outside the provider.
 
-<details>
-<summary>Full coverage</summary>
-
-- **Servers** — server, PHP versions & config (cli/fpm/pool/opcache, max upload & execution), network, logs.
-- **Sites** — site, environment, deployments (script, key, push-to-deploy, history), commands, workers, redirect & security rules, SSL, load balancing, webhooks, and integration toggles (`octane`, `horizon`, `pulse`, `reverb`, `laravel-scheduler`, `laravel-maintenance`, `inertia`).
-- **Services** — daemons (background processes), scheduled jobs, firewall rules, databases, database users, database backups, nginx templates, monitors, SSH keys.
-- **Organization** — teams, roles & permissions, recipes, storage providers, server credentials, VPCs.
-- **Data sources** — a read for everything above plus providers / regions / sizes, organizations and the current user.
-
-</details>
-
-## 📚 Documentation
-
-Per-resource docs live under [`docs/`](docs/), generated from the schema with `make docs` (build + export schema + tfplugindocs).
+See [provider configuration](docs/index.md), [examples](examples/) and the [upgrade notes](MIGRATION.md). Protect access to plans and state files. A sensitive attribute is still stored in state.
 
 ## 🤝 Contributing
 
-PRs welcome. Conventional Commits required (enforced via commitlint). Husky runs the linters/formatters on `git commit`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the local test suite, API generation and pull request workflow. Use [Conventional Commits](https://www.conventionalcommits.org/).
 
 > [!TIP]
-> Run `make build && go vet ./...` before pushing — CI will catch what husky missed.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
+> Run `make build vet lint test testacc` and `pnpm check` before opening a PR. The mock acceptance suite needs an installed CLI and uses a local Forge API double.
 
 ## 🛣️ Versioning
 

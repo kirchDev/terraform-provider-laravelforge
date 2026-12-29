@@ -15,47 +15,55 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 ## Development setup
 
-Requirements:
-
-- **Go 1.27+** (the provider; `go.mod` pins `toolchain go1.27.5`, which Go fetches on its own), `golangci-lint` 2.15.0 and `govulncheck` (`go install golang.org/x/vuln/cmd/govulncheck@latest`)
-- Node **24+** and **pnpm 12** (the meta layer: lint/format/hooks/release tooling)
-- `git`; OpenTofu or Terraform to load the built binary
-- A Forge API token (`FORGE_TOKEN`) for acceptance tests (`make testacc`)
-
-Clone and install:
+Use Go 1.27 with the `go1.27.5` toolchain from [go.mod](go.mod), golangci-lint 2.15.0 and govulncheck. Install Node 24 and the pnpm version pinned in [package.json](package.json). The mock acceptance suite needs an installed OpenTofu or Terraform CLI. Use version 1.11 or later for write-only arguments.
 
 ```bash
 git clone https://github.com/kirchDev/terraform-provider-laravelforge.git
 cd terraform-provider-laravelforge
-pnpm install   # wires husky hooks
-make build     # builds the provider binary
+git switch dev
+pnpm install --frozen-lockfile
+make build
 ```
 
 ## Running the suite
 
-| Command          | What it does                              |
-| :--------------- | :---------------------------------------- |
-| `make build`     | Build the provider binary.                |
-| `make vet`       | `go vet ./...`.                           |
-| `make test`      | Go unit tests.                            |
-| `pnpm lint`      | oxlint across the repo.                   |
-| `pnpm format`    | oxfmt check across JS / JSON / YAML / MD. |
-| `pnpm check`     | Runs `lint` and `format`.                 |
-| `pnpm check:fix` | Auto-fix lint + format issues.            |
+Set the CLI path before running any Go tests so the test harness can use the installed binary. The tests use local HTTP mocks. Leave `FORGE_TOKEN` and `FORGE_ENDPOINT` unset.
 
-The same commands run in CI — keep them green before you push.
+```bash
+export TF_ACC_TERRAFORM_PATH="$(command -v tofu)"
+export TF_ACC_PROVIDER_HOST=registry.opentofu.org
+
+make build vet lint test testacc
+go test -race ./...
+make vuln
+pnpm check
+```
+
+For Terraform, set `TF_ACC_TERRAFORM_PATH` to `"$(command -v terraform)"` and use `registry.terraform.io` for `TF_ACC_PROVIDER_HOST`. Run `gofmt -s -l .` and `tofu fmt -check -recursive examples` to check formatting. See the [Go and project checks](.github/workflows/ci.yml) and [GNUmakefile](GNUmakefile) for details.
+
+## Reviewing the Forge API
+
+The [OpenAPI document](https://forge.laravel.com/api/docs.openapi) is public. Download a local copy to the ignored path below. The generator and snapshot tests read that file without making API calls.
+
+```bash
+curl --fail --location --output .forge-openapi.json https://forge.laravel.com/api/docs.openapi
+go run ./internal/apigen -spec .forge-openapi.json
+FORGE_OPENAPI="$PWD/.forge-openapi.json" go test ./internal/apigen
+```
+
+Review the [operation inventory](API-COVERAGE.md), the [collection metadata](internal/provider/collections_gen.go) and the [Forge changelog](https://laravel.com/forge/docs/changelog) together. The generator rejects unclassified operations, removed mappings and unknown collection shapes. Review changed request fields, aliases, nullable values, scopes and deprecations against the implementation. A successful generation alone does not verify server behavior.
+
+Keep [operation mappings](internal/apigen/operations.go) in sync with provider registrations. Include HTTP tests for request bodies, response identity, asynchronous completion and access errors. Check updates, imports and compatibility with prior state. Never add a real Forge token or run a provisioning action to test a pull request.
+
+## Rendering documentation
+
+Edit schema descriptions and the [examples](examples/). Then run `make docs` and include the generated pages in your change. The [documentation script](scripts/gen-docs.sh) builds the provider locally, loads it with a temporary CLI override and passes its schema to tfplugindocs. It needs `jq` and downloads the pinned documentation tool with Go. Override `TFPLUGINDOCS_VERSION` only to test another release. Generation does not query a Forge account.
 
 ## Branching & PRs
 
-1. **Don't push directly to `main`.** Branch off `main` for every change.
-2. **Conventional Commits required.** Commitlint enforces this on every commit. Examples:
-   - `feat(server): add laravelforge_server resource`
-   - `fix(client): handle 429 rate-limit responses`
-   - `docs(readme): document the provider config block`
-   - `chore(deps): bump terraform-plugin-framework`
-   - Breaking changes: `feat!: ...` or include `BREAKING CHANGE:` in the body.
-3. **One concern per PR.** Smaller PRs land faster.
-4. **Update relevant docs.** README, CONTRIBUTING, or resource docs if you change behaviour.
+1. Branch from `dev` and open a pull request back to `dev`. Sign commits and use [Conventional Commits](https://www.conventionalcommits.org/), such as `feat(site): add Git configuration` or `fix(client): handle rate limits`. Mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
+2. Keep the change focused, include tests and update user documentation. Review the [PR template](.github/pull_request_template.md).
+3. Leave the version and `CHANGELOG.md` to [bumpthis](bumpthis.toml). The [release-owned files check](.github/workflows/release-owned-files.yml) protects these files. Promotion from `dev` to `main` uses a separate reviewed PR and a merge commit. The [release workflow](.github/workflows/release.yml) runs on `main`.
 
 ## Style & quality gates
 
