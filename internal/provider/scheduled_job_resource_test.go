@@ -10,15 +10,12 @@ import (
 // TestAccScheduledJobResource drives laravelforge_scheduled_job through create →
 // import. Forge has no update endpoint, so every input is replace-only.
 //
-// The mock Capitalizes the frequency it echoes back (the real API returns
-// "Custom" for a "custom" request). The resource deliberately does NOT refresh
-// command/user/frequency/name from the read, so state keeps the lowercase
-// config value and the post-apply refresh stays drift-free — this test fails if
-// that guard regresses. Those same fields aren't returned by the read, so they
-// can't round-trip through import and are verify-ignored.
+// The mock capitalizes the frequency it echoes back (the real API returns
+// "Custom" for "custom"). Refresh and import must normalize that label and
+// restore all readable inputs without a post-apply diff.
 func TestAccScheduledJobResource(t *testing.T) {
 	newMockForge(t, mockOpts{
-		typeName: "scheduled-jobs",
+		typeName: "scheduledJobs",
 		defaults: map[string]any{
 			"status":        "installed",
 			"next_run_time": "2026-06-08T00:00:00Z",
@@ -26,7 +23,7 @@ func TestAccScheduledJobResource(t *testing.T) {
 			"updated_at":    "2026-06-07T00:00:00Z",
 		},
 		onRead: func(attrs map[string]any) {
-			// Emulate the API echoing a Capitalized frequency ("custom" → "Custom").
+			// Emulate the API echoing a capitalized frequency ("custom" → "Custom").
 			if f, ok := attrs["frequency"].(string); ok && f != "" {
 				attrs["frequency"] = strings.ToUpper(f[:1]) + f[1:]
 			}
@@ -58,13 +55,11 @@ resource "laravelforge_scheduled_job" "test" {
 					resource.TestCheckResourceAttrSet(rn, "id"),
 				),
 			},
-			{ // import: organization/server_id/scheduled_job_id. command/user/
-				// frequency aren't returned by the read, so they can't round-trip.
-				ResourceName:            rn,
-				ImportState:             true,
-				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"command", "user", "frequency"},
-				ImportStateIdFunc:       importIDFunc(rn, "organization", "server_id", "id"),
+			{ // import and verify the full job
+				ResourceName:      rn,
+				ImportState:       true,
+				ImportStateVerify: true,
+				ImportStateIdFunc: importIDFunc(rn, "organization", "server_id", "id"),
 			},
 		},
 	})

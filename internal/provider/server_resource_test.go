@@ -30,6 +30,8 @@ resource "laravelforge_server" "test" {
   name           = %q
   type           = "app"
   cloud_provider = "hetzner"
+  ubuntu_version = "26.04"
+  hetzner = { region_id = "fsn1", size_id = "cx21", network_id = 12 }
 }
 `, name)
 	}
@@ -52,10 +54,11 @@ resource "laravelforge_server" "test" {
 				Check:  resource.TestCheckResourceAttr(rn, "name", "web-2"),
 			},
 			{ // import: organization/id
-				ResourceName:      rn,
-				ImportState:       true,
-				ImportStateVerify: true,
-				ImportStateIdFunc: importIDFunc(rn, "organization", "id"),
+				ResourceName:            rn,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"hetzner"},
+				ImportStateIdFunc:       importIDFunc(rn, "organization", "id"),
 			},
 		},
 	})
