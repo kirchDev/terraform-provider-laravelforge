@@ -3,10 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -35,10 +32,10 @@ type nginxTemplateResource struct {
 // nginxTemplateAttributes mirrors the JSON:API "attributes" of an nginx
 // template (read shape).
 type nginxTemplateAttributes struct {
-	Name      string `json:"name"`
-	Content   string `json:"content"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	Name      string  `json:"name"`
+	Content   string  `json:"content"`
+	CreatedAt *string `json:"created_at"`
+	UpdatedAt *string `json:"updated_at"`
 }
 
 type nginxTemplateResourceModel struct {
@@ -60,11 +57,13 @@ func (r *nginxTemplateResource) Schema(_ context.Context, _ resource.SchemaReque
 		MarkdownDescription: "Manages a custom nginx template on a Laravel Forge server.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the template belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -78,7 +77,7 @@ func (r *nginxTemplateResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "Template name.",
 				Required:            true,
 			},
-			"content": schema.StringAttribute{
+			"content": schema.StringAttribute{Sensitive: true,
 				MarkdownDescription: "Nginx configuration template content (supports Forge variable substitution).",
 				Required:            true,
 			},
@@ -101,7 +100,7 @@ func (r *nginxTemplateResource) Configure(_ context.Context, req resource.Config
 }
 
 func (r *nginxTemplateResource) basePath(m *nginxTemplateResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/nginx/templates", m.Organization.ValueString(), m.ServerID.ValueInt64())
+	return serverPath(m.Organization, m.ServerID) + "/nginx/templates"
 }
 
 func (r *nginxTemplateResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -121,18 +120,21 @@ func (r *nginxTemplateResource) Create(ctx context.Context, req resource.CreateR
 		resp.Diagnostics.AddError("Unable to create Forge nginx template", err.Error())
 		return
 	}
-	id, err := strconv.ParseInt(idStr, 10, 64)
+	id, err := orgNumericID(idStr)
 	if err != nil {
-		resp.Diagnostics.AddError("Unexpected nginx template ID", fmt.Sprintf("Forge returned a non-numeric nginx template ID %q: %s", idStr, err))
+		resp.Diagnostics.AddError("Unexpected nginx template ID", err.Error())
 		return
 	}
 	plan.ID = types.Int64Value(id)
 
-	if err := r.readInto(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Unable to read nginx template after create", err.Error())
+	readErr := r.readInto(ctx, &plan)
+	if retainAcceptedCreate(ctx, req, resp, plan.ID, types.StringNull(), readErr, "") {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if readErr != nil {
+		resp.Diagnostics.AddError("Unable to read nginx template after create", readErr.Error())
+	}
 }
 
 func (r *nginxTemplateResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -142,7 +144,11 @@ func (r *nginxTemplateResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	if err := r.readInto(ctx, &state); err != nil {
+	err := r.readInto(ctx, &state)
+	if retainPendingRead(ctx, req, resp, types.StringNull(), err) {
+		return
+	}
+	if err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -184,27 +190,14 @@ func (r *nginxTemplateResource) Delete(ctx context.Context, req resource.DeleteR
 		return
 	}
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.ID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := r.client.DeleteAndWait(ctx, itemPath); err != nil && !client.NotFound(err) {
 		resp.Diagnostics.AddError("Unable to delete Forge nginx template", err.Error())
 	}
 }
 
 // ImportState accepts "organization/server_id/template_id".
 func (r *nginxTemplateResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/template_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	templateID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and template_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), templateID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "id")
 }
 
 // readInto GETs the nginx template identified by m and fills computed fields.
@@ -212,12 +205,17 @@ func (r *nginxTemplateResource) ImportState(ctx context.Context, req resource.Im
 func (r *nginxTemplateResource) readInto(ctx context.Context, m *nginxTemplateResourceModel) error {
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(m), m.ID.ValueInt64())
 	var a nginxTemplateAttributes
-	if _, err := r.client.Get(ctx, itemPath, &a); err != nil {
+	if err := readNumericItem(ctx, r.client, itemPath, m.ID, &a, "nginxTemplates"); err != nil {
 		return err
 	}
+	if a.Name == "" {
+		return fmt.Errorf("missing Nginx template name in Forge response")
+	}
 	m.Name = types.StringValue(a.Name)
-	m.Content = types.StringValue(a.Content)
-	m.CreatedAt = types.StringValue(a.CreatedAt)
-	m.UpdatedAt = types.StringValue(a.UpdatedAt)
+	if !configured(m.Content) || !sameFileContents(m.Content.ValueString(), a.Content) {
+		m.Content = types.StringValue(a.Content)
+	}
+	m.CreatedAt = types.StringPointerValue(a.CreatedAt)
+	m.UpdatedAt = types.StringPointerValue(a.UpdatedAt)
 	return nil
 }

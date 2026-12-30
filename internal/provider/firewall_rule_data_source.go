@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -54,13 +55,13 @@ func (d *firewallRuleDataSource) Metadata(_ context.Context, req datasource.Meta
 	resp.TypeName = req.ProviderTypeName + "_firewall_rule"
 }
 
-func (d *firewallRuleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *firewallRuleDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge firewall rule by ID on a server.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server the firewall rule belongs to.", Required: true},
-			"id":           schema.Int64Attribute{MarkdownDescription: "Numeric ID of the firewall rule.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the firewall rule belongs to.", Required: true},
+			"id":           schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the firewall rule.", Required: true},
 			"name":         schema.StringAttribute{MarkdownDescription: "Name of the firewall rule.", Computed: true},
 			"port":         schema.StringAttribute{MarkdownDescription: "Port or port range for the firewall rule.", Computed: true},
 			"type":         schema.StringAttribute{MarkdownDescription: "Rule type (`allow` or `deny`).", Computed: true},
@@ -70,6 +71,7 @@ func (d *firewallRuleDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last-update timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *firewallRuleDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -93,9 +95,9 @@ func (d *firewallRuleDataSource) Read(ctx context.Context, req datasource.ReadRe
 
 	// Firewall-rule reads are server-scoped (the resource's links.self), unlike
 	// sites whose single read is org-level.
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/firewall-rules/%d", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.ID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/firewall-rules/%d", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.ID.ValueInt64())
 	var a firewallRuleAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge firewall rule", err.Error())
 		return
 	}

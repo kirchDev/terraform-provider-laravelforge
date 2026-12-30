@@ -2,8 +2,8 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -63,11 +63,11 @@ func (d *orgServerCredentialLookupDataSource) Metadata(_ context.Context, req da
 	resp.TypeName = req.ProviderTypeName + "_org_server_credential_lookup"
 }
 
-func (d *orgServerCredentialLookupDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgServerCredentialLookupDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Lists all Laravel Forge server credentials within an organization.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Slug of the Forge organization whose server credentials to list.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Slug of the Forge organization whose server credentials to list.", Required: true},
 			"credentials": schema.ListNestedAttribute{
 				MarkdownDescription: "Server credentials in the organization.",
 				Computed:            true,
@@ -84,6 +84,7 @@ func (d *orgServerCredentialLookupDataSource) Schema(_ context.Context, _ dataso
 			},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgServerCredentialLookupDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -105,7 +106,7 @@ func (d *orgServerCredentialLookupDataSource) Read(ctx context.Context, req data
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/server-credentials", data.Organization.ValueString())
+	path := fmt.Sprintf("/api/orgs/%s/server-credentials", url.PathEscape(data.Organization.ValueString()))
 	resources, err := d.client.List(ctx, path)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge server credentials", err.Error())
@@ -115,11 +116,9 @@ func (d *orgServerCredentialLookupDataSource) Read(ctx context.Context, req data
 	data.Credentials = make([]orgServerCredentialLookupModel, 0, len(resources))
 	for _, r := range resources {
 		var a orgServerCredentialLookupAttributes
-		if len(r.Attributes) > 0 {
-			if err := json.Unmarshal(r.Attributes, &a); err != nil {
-				resp.Diagnostics.AddError("Unable to decode Forge server credential", err.Error())
-				return
-			}
+		if err := r.Decode(&a); err != nil {
+			resp.Diagnostics.AddError("Unable to decode Forge server credential", err.Error())
+			return
 		}
 		data.Credentials = append(data.Credentials, orgServerCredentialLookupModel{
 			ID:            types.StringValue(r.ID),

@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -43,7 +45,12 @@ func (p *LaravelForgeProvider) Metadata(_ context.Context, _ provider.MetadataRe
 
 func (p *LaravelForgeProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manage [Laravel Forge](https://forge.laravel.com) resources as code.",
+		MarkdownDescription: "Manage [Laravel Forge](https://forge.laravel.com) using its [organization-scoped API](https://laravel.com/forge/docs/api-reference/introduction). " +
+			"Choose an organization slug for each scoped resource or data source. Use `FORGE_TOKEN` to supply a token with access to the operations you need. " +
+			"Explicit provider arguments override environment variables.\n\n" +
+			"Review the [migration guide](https://github.com/kirchDev/terraform-provider-laravelforge/blob/main/MIGRATION.md) before upgrading. " +
+			"Sensitive values are stored in state. Protect your state backend and saved plans. " +
+			"Write-only inputs require OpenTofu or Terraform 1.11 or later.",
 		Attributes: map[string]schema.Attribute{
 			"token": schema.StringAttribute{
 				MarkdownDescription: "Laravel Forge API token. May also be set via the `FORGE_TOKEN` environment variable.",
@@ -51,7 +58,7 @@ func (p *LaravelForgeProvider) Schema(_ context.Context, _ provider.SchemaReques
 				Sensitive:           true,
 			},
 			"endpoint": schema.StringAttribute{
-				MarkdownDescription: "Base URL of the Forge API. Defaults to `https://forge.laravel.com`. May also be set via `FORGE_ENDPOINT`.",
+				MarkdownDescription: "Base URL of the Forge API, without `/api`, credentials, query or fragment. Defaults to `https://forge.laravel.com`. May also be set via `FORGE_ENDPOINT`. Only use trusted endpoints because requests carry your API token.",
 				Optional:            true,
 			},
 		},
@@ -62,6 +69,15 @@ func (p *LaravelForgeProvider) Configure(ctx context.Context, req provider.Confi
 	var config LaravelForgeProviderModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if config.Endpoint.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("endpoint"),
+			"Unknown Forge API endpoint",
+			"Provide a known endpoint or omit the argument to use FORGE_ENDPOINT or the default Forge address.",
+		)
 		return
 	}
 
@@ -95,6 +111,18 @@ func (p *LaravelForgeProvider) Configure(ctx context.Context, req provider.Confi
 		return
 	}
 
+	if endpoint != "" {
+		base, err := url.Parse(endpoint)
+		if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Hostname() == "" || base.User != nil || strings.ContainsAny(endpoint, "?#") {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("endpoint"),
+				"Invalid Forge API endpoint",
+				"Provide an absolute HTTP or HTTPS base URL without credentials, a query string or a fragment.",
+			)
+			return
+		}
+	}
+
 	c := client.New(endpoint, token)
 	resp.DataSourceData = c
 	resp.ResourceData = c
@@ -103,9 +131,11 @@ func (p *LaravelForgeProvider) Configure(ctx context.Context, req provider.Confi
 func (p *LaravelForgeProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewDaemonResource,
+		NewDatabasePasswordResource,
 		NewDatabaseResource,
 		NewDatabaseUserResource,
 		NewFirewallRuleResource,
+		NewLoadBalancerSiteResource,
 		NewMonitorResource,
 		NewNginxTemplateResource,
 		NewOrgRoleResource,
@@ -115,12 +145,15 @@ func (p *LaravelForgeProvider) Resources(_ context.Context) []func() resource.Re
 		NewOrgTeamInviteResource,
 		NewOrgTeamMemberResource,
 		NewOrgTeamRecipeShareResource,
+		NewOrgTeamServerCredentialShareResource,
 		NewOrgTeamServerShareResource,
 		NewRecipeResource,
+		NewRedirectRuleOrderResource,
 		NewRedirectRuleResource,
 		NewSSLCertificateResource,
 		NewScheduledJobResource,
 		NewSecurityRuleResource,
+		NewServerArchiveResource,
 		NewServerBackgroundProcessResource,
 		NewServerBackupConfigurationResource,
 		NewServerNetworkResource,
@@ -142,6 +175,7 @@ func (p *LaravelForgeProvider) Resources(_ context.Context) []func() resource.Re
 		NewSiteDomainNginxResource,
 		NewSiteDomainResource,
 		NewSiteEnvironmentResource,
+		NewSiteGitResource,
 		NewSiteHealthcheckResource,
 		NewSiteHeartbeatResource,
 		NewSiteHorizonResource,
@@ -156,6 +190,7 @@ func (p *LaravelForgeProvider) Resources(_ context.Context) []func() resource.Re
 		NewSitePushToDeployResource,
 		NewSiteResource,
 		NewSiteReverbResource,
+		NewSiteScheduledJobResource,
 		NewTeamResource,
 		NewWebhookResource,
 		NewWorkerResource,
@@ -163,7 +198,7 @@ func (p *LaravelForgeProvider) Resources(_ context.Context) []func() resource.Re
 }
 
 func (p *LaravelForgeProvider) DataSources(_ context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{
+	sources := []func() datasource.DataSource{
 		NewCredentialDataSource,
 		NewCurrentUserDataSource,
 		NewDaemonDataSource,
@@ -184,6 +219,7 @@ func (p *LaravelForgeProvider) DataSources(_ context.Context) []func() datasourc
 		NewOrgTeamInviteDataSource,
 		NewOrgTeamMemberDataSource,
 		NewOrgTeamRecipeShareDataSource,
+		NewOrgTeamServerCredentialShareDataSource,
 		NewOrgTeamServerShareDataSource,
 		NewOrganizationDataSource,
 		NewPermissionDataSource,
@@ -194,16 +230,21 @@ func (p *LaravelForgeProvider) DataSources(_ context.Context) []func() datasourc
 		NewProviderSizeDataSource,
 		NewRecipeDataSource,
 		NewRedirectRuleDataSource,
+		NewRedirectRulesExportDataSource,
 		NewRegionDataSource,
 		NewSSLCertificateDataSource,
 		NewScheduledJobDataSource,
+		NewScheduledJobOutputDataSource,
 		NewSecurityRuleDataSource,
 		NewServerArchiveDataSource,
 		NewServerBackgroundProcessDataSource,
+		NewServerBackgroundProcessLogDataSource,
 		NewServerBackupConfigurationDataSource,
 		NewServerBackupInstanceDataSource,
 		NewServerDataSource,
 		NewServerEventDataSource,
+		NewServerEventOutputDataSource,
+		NewServerKeyDataSource,
 		NewServerLogDataSource,
 		NewServerNetworkDataSource,
 		NewServerNetworkInfoDataSource,
@@ -219,12 +260,14 @@ func (p *LaravelForgeProvider) DataSources(_ context.Context) []func() datasourc
 		NewServerSSHKeyDataSource,
 		NewSiteApplicationLogDataSource,
 		NewSiteCommandDataSource,
+		NewSiteCommandOutputDataSource,
 		NewSiteComposerCredentialDataSource,
 		NewSiteDataSource,
 		NewSiteDeployHookDataSource,
 		NewSiteDeployKeyDataSource,
 		NewSiteDeployScriptDataSource,
 		NewSiteDeploymentDataSource,
+		NewSiteDeploymentLogDataSource,
 		NewSiteDeploymentStatusDataSource,
 		NewSiteDomainConfigurationDataSource,
 		NewSiteDomainDataSource,
@@ -244,8 +287,11 @@ func (p *LaravelForgeProvider) DataSources(_ context.Context) []func() datasourc
 		NewSiteOctaneDataSource,
 		NewSitePulseDataSource,
 		NewSiteReverbDataSource,
+		NewSiteScheduledJobDataSource,
+		NewSiteScheduledJobOutputDataSource,
 		NewTeamDataSource,
 		NewWebhookDataSource,
 		NewWorkerDataSource,
 	}
+	return append(sources, collectionDataSources()...)
 }

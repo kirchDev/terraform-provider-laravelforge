@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -42,17 +43,18 @@ func (d *siteNginxErrorLogDataSource) Metadata(_ context.Context, req datasource
 	resp.TypeName = req.ProviderTypeName + "_site_nginx_error_log"
 }
 
-func (d *siteNginxErrorLogDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteNginxErrorLogDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the nginx error log content for a Laravel Forge site.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "Numeric ID of the site.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the site.", Required: true},
 			"id":           schema.StringAttribute{MarkdownDescription: "Identifier of the nginx error log resource.", Computed: true},
-			"content":      schema.StringAttribute{MarkdownDescription: "Contents of the nginx error log.", Computed: true},
+			"content":      schema.StringAttribute{Sensitive: true, MarkdownDescription: "Contents of the nginx error log.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteNginxErrorLogDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -74,7 +76,7 @@ func (d *siteNginxErrorLogDataSource) Read(ctx context.Context, req datasource.R
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/logs/nginx-error", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
+	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/logs/nginx-error", url.PathEscape(data.Organization.ValueString()), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
 	var a siteNginxErrorLogAttributes
 	id, err := d.client.Get(ctx, path, &a)
 	if err != nil {

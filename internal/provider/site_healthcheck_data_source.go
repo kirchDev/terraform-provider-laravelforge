@@ -36,16 +36,17 @@ func (d *siteHealthcheckDataSource) Metadata(_ context.Context, req datasource.M
 	resp.TypeName = req.ProviderTypeName + "_site_healthcheck"
 }
 
-func (d *siteHealthcheckDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteHealthcheckDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the healthcheck endpoint configuration for a Laravel Forge site.",
 		Attributes: map[string]schema.Attribute{
-			"organization":         schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":            schema.Int64Attribute{MarkdownDescription: "ID of the server the site belongs to.", Required: true},
-			"site_id":              schema.Int64Attribute{MarkdownDescription: "ID of the site whose healthcheck endpoint is fetched.", Required: true},
-			"healthcheck_endpoint": schema.StringAttribute{MarkdownDescription: "The endpoint / URL used to perform healthchecks.", Computed: true},
+			"organization":         schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":            schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server the site belongs to.", Required: true},
+			"site_id":              schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the site whose healthcheck endpoint is fetched.", Required: true},
+			"healthcheck_endpoint": schema.StringAttribute{Sensitive: true, MarkdownDescription: "The endpoint / URL used to perform healthchecks.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteHealthcheckDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -67,7 +68,7 @@ func (d *siteHealthcheckDataSource) Read(ctx context.Context, req datasource.Rea
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/healthcheck", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
+	path := siteWritePath(data.Organization, data.ServerID, data.SiteID) + "/healthcheck"
 	var a siteHealthcheckAttributes
 	if _, err := d.client.Get(ctx, path, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge site healthcheck endpoint", err.Error())

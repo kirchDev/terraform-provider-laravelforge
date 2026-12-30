@@ -36,16 +36,17 @@ func (d *siteDeployKeyDataSource) Metadata(_ context.Context, req datasource.Met
 	resp.TypeName = req.ProviderTypeName + "_site_deploy_key"
 }
 
-func (d *siteDeployKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *siteDeployKeyDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches the deploy key for a Laravel Forge site.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "ID of the server that owns the site.", Required: true},
-			"site_id":      schema.Int64Attribute{MarkdownDescription: "ID of the site the deploy key belongs to.", Required: true},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the server that owns the site.", Required: true},
+			"site_id":      schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the site the deploy key belongs to.", Required: true},
 			"key":          schema.StringAttribute{MarkdownDescription: "The public deploy key for the site.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *siteDeployKeyDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -67,7 +68,7 @@ func (d *siteDeployKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/deploy-key", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.SiteID.ValueInt64())
+	path := siteWritePath(data.Organization, data.ServerID, data.SiteID) + "/deploy-key"
 	var a siteDeployKeyAttributes
 	if _, err := d.client.Get(ctx, path, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge site deploy key", err.Error())

@@ -7,12 +7,12 @@ import (
 )
 
 // TestAccSiteHorizonResource drives laravelforge_site_horizon, the exemplar of
-// the integration-toggle singletons: it has no id, create/read/delete all hit
+// the site integration singletons. Create, Read and Delete all hit
 // the same path, create POSTs no body, and there is no update (every input is a
 // RequiresReplace parent id). The mock runs in singleton mode (keyed by path).
 func TestAccSiteHorizonResource(t *testing.T) {
 	newMockForge(t, mockOpts{
-		typeName:  "horizon",
+		typeName:  "horizonIntegrations",
 		singleton: true,
 		defaults: map[string]any{
 			"enabled":           "true",
@@ -36,11 +36,11 @@ resource "laravelforge_site_horizon" "test" {
 				Config: cfg,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rn, "enabled", "true"),
+					resource.TestCheckResourceAttr(rn, "id", "0"),
 					resource.TestCheckResourceAttr(rn, "horizon_installed", "true"),
 				),
 			},
-			{ // import: organization/server_id/site_id. The resource has no `id`,
-				// so point the verifier at a present identifier attribute.
+			{ // The parent path identifies the integration independently of the status ID.
 				ResourceName:                         rn,
 				ImportState:                          true,
 				ImportStateVerify:                    true,

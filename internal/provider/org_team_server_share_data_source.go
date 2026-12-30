@@ -2,11 +2,11 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/kirchDev/terraform-provider-laravelforge/internal/client"
 )
@@ -34,13 +34,13 @@ func (d *orgTeamServerShareDataSource) Metadata(_ context.Context, req datasourc
 	resp.TypeName = req.ProviderTypeName + "_org_team_server_share"
 }
 
-func (d *orgTeamServerShareDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *orgTeamServerShareDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge server shared with a team by server ID.",
 		Attributes: map[string]schema.Attribute{
-			"organization":       schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"team_id":            schema.Int64Attribute{MarkdownDescription: "ID of the team the server is shared with.", Required: true},
-			"server_id":          schema.Int64Attribute{MarkdownDescription: "ID of the shared server.", Required: true},
+			"organization":       schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"team_id":            schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the team the server is shared with.", Required: true},
+			"server_id":          schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "ID of the shared server.", Required: true},
 			"name":               schema.StringAttribute{MarkdownDescription: "Server name.", Computed: true},
 			"slug":               schema.StringAttribute{MarkdownDescription: "Server slug.", Computed: true},
 			"type":               schema.StringAttribute{MarkdownDescription: "Server type (e.g. `app`, `web`, `database`).", Computed: true},
@@ -52,8 +52,25 @@ func (d *orgTeamServerShareDataSource) Schema(_ context.Context, _ datasource.Sc
 			"php_version":        schema.StringAttribute{MarkdownDescription: "Installed PHP version.", Computed: true},
 			"is_ready":           schema.BoolAttribute{MarkdownDescription: "Whether the server has finished provisioning.", Computed: true},
 			"created_at":         schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
+			"credential_id":      schema.Int64Attribute{MarkdownDescription: "ID of the provisioning credential.", Computed: true},
+			"ubuntu_version":     schema.StringAttribute{MarkdownDescription: "Installed Ubuntu version.", Computed: true},
+			"ssh_port":           schema.Int64Attribute{MarkdownDescription: "SSH port.", Computed: true},
+			"identifier":         schema.StringAttribute{MarkdownDescription: "Cloud provider server identifier.", Computed: true},
+			"php_cli_version":    schema.StringAttribute{MarkdownDescription: "PHP version used by the command line.", Computed: true},
+			"opcache_status":     schema.StringAttribute{MarkdownDescription: "Current OPcache status.", Computed: true},
+			"database_type":      schema.StringAttribute{MarkdownDescription: "Database engine.", Computed: true},
+			"db_status":          schema.StringAttribute{MarkdownDescription: "Database service status.", Computed: true},
+			"redis_status":       schema.StringAttribute{MarkdownDescription: "Redis service status.", Computed: true},
+			"revoked":            schema.BoolAttribute{MarkdownDescription: "Whether Forge access has been revoked.", Computed: true},
+			"updated_at":         schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
+			"connection_status":  schema.StringAttribute{MarkdownDescription: "Forge connection status.", Computed: true},
+			"timezone":           schema.StringAttribute{MarkdownDescription: "Server time zone.", Computed: true},
+			"local_public_key":   schema.StringAttribute{MarkdownDescription: "Public SSH key of the server.", Computed: true},
+			"tag_ids":            schema.SetAttribute{MarkdownDescription: "Tag IDs when Forge includes the relationship.", Computed: true, ElementType: types.StringType},
+			"php_version_ids":    schema.SetAttribute{MarkdownDescription: "PHP version IDs when Forge includes the relationship.", Computed: true, ElementType: types.StringType},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *orgTeamServerShareDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -75,34 +92,10 @@ func (d *orgTeamServerShareDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	indexPath := fmt.Sprintf("/api/orgs/%s/teams/%d/servers", data.Organization.ValueString(), data.TeamID.ValueInt64())
-	resources, err := d.client.List(ctx, indexPath)
-	if err != nil {
+	share := orgTeamServerShareResource{client: d.client}
+	if err := share.readInto(ctx, &data); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge team server share", err.Error())
 		return
 	}
-
-	want := data.ServerID.ValueInt64()
-	var found *orgTeamServerShareAttributes
-	for _, res := range resources {
-		if len(res.Attributes) == 0 {
-			continue
-		}
-		var a orgTeamServerShareAttributes
-		if err := json.Unmarshal(res.Attributes, &a); err != nil {
-			resp.Diagnostics.AddError("Unable to decode Forge team server share", err.Error())
-			return
-		}
-		if a.ID == want {
-			found = &a
-			break
-		}
-	}
-	if found == nil {
-		resp.Diagnostics.AddError("Forge team server share not found", fmt.Sprintf("Server %d is not shared with team %d.", want, data.TeamID.ValueInt64()))
-		return
-	}
-
-	applyOrgTeamServerShareAttrs(&data, found)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

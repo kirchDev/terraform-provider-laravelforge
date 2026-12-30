@@ -3,10 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -54,24 +51,27 @@ func (r *siteNginxResource) Metadata(_ context.Context, req resource.MetadataReq
 
 func (r *siteNginxResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages the site-level raw Nginx configuration on a Laravel Forge site (singleton per site).",
+		MarkdownDescription: "Manages the raw Nginx configuration of one site. Destroy leaves the current configuration in place. Protect state access because the configuration can contain secrets.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the site belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the site.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
-			"config": schema.StringAttribute{
+			"config": schema.StringAttribute{Sensitive: true,
 				MarkdownDescription: "Raw Nginx configuration for the site.",
 				Required:            true,
 			},
@@ -92,15 +92,23 @@ func (r *siteNginxResource) Configure(_ context.Context, req resource.ConfigureR
 }
 
 func (r *siteNginxResource) nginxPath(m *siteNginxResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/nginx", m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+	return siteWritePath(m.Organization, m.ServerID, m.SiteID) + "/nginx"
 }
 
 // write PUTs the desired config (the singleton has no create endpoint; create
 // and update are both a PUT of the raw config).
 func (r *siteNginxResource) write(ctx context.Context, plan *siteNginxResourceModel) error {
 	body := map[string]any{"config": plan.Config.ValueString()}
-	_, err := r.client.Write(ctx, "PUT", r.nginxPath(plan), body, nil)
-	return err
+	if _, err := r.client.Write(ctx, "PUT", r.nginxPath(plan), body, nil); err != nil {
+		return err
+	}
+	return r.client.WaitFor(ctx, func() (bool, error) {
+		var a siteNginxAttributes
+		if _, err := r.client.Get(ctx, r.nginxPath(plan), &a); err != nil {
+			return false, err
+		}
+		return a.Content != nil && sameFileContents(plan.Config.ValueString(), *a.Content), nil
+	})
 }
 
 func (r *siteNginxResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -132,7 +140,9 @@ func (r *siteNginxResource) Read(ctx context.Context, req resource.ReadRequest, 
 		resp.Diagnostics.AddError("Unable to read Forge site Nginx configuration", err.Error())
 		return
 	}
-	state.Config = types.StringPointerValue(a.Content)
+	if a.Content == nil || state.Config.IsNull() || !sameFileContents(state.Config.ValueString(), *a.Content) {
+		state.Config = types.StringPointerValue(a.Content)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -157,18 +167,5 @@ func (r *siteNginxResource) Delete(_ context.Context, _ resource.DeleteRequest, 
 
 // ImportState accepts "organization/server_id/site_id".
 func (r *siteNginxResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and site_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "site_id")
 }

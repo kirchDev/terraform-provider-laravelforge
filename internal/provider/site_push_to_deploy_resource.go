@@ -3,10 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -16,11 +13,6 @@ import (
 
 	"github.com/kirchDev/terraform-provider-laravelforge/internal/client"
 )
-
-// --- Singleton toggle resource. Push-to-deploy has no GET/PUT: POST enables,
-// DELETE disables, and the presence of the resource in state means enabled.
-// There is no read endpoint, so Read is a no-op that preserves state and no
-// matching data source exists. ---
 
 var (
 	_ resource.Resource                = (*sitePushToDeployResource)(nil)
@@ -49,22 +41,22 @@ func (r *sitePushToDeployResource) Metadata(_ context.Context, req resource.Meta
 
 func (r *sitePushToDeployResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Enables push-to-deploy for a Laravel Forge site. This is a singleton " +
-			"toggle: the presence of the resource means push-to-deploy is enabled, and destroying " +
-			"it disables push-to-deploy. The Forge API exposes no read endpoint for this toggle, so " +
-			"its state is tracked solely by Terraform.",
+		MarkdownDescription: "Enables push-to-deploy and reads the site's quick_deploy setting to detect drift. Destroy disables push-to-deploy. For new sites you may instead set push_to_deploy directly on the site. Manage this setting in one place.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the site belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"site_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the site to enable push-to-deploy on.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -87,8 +79,7 @@ func (r *sitePushToDeployResource) Configure(_ context.Context, req resource.Con
 
 // path returns the push-to-deploy singleton endpoint for the site in m.
 func (r *sitePushToDeployResource) path(m *sitePushToDeployResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/sites/%d/deployments/push-to-deploy",
-		m.Organization.ValueString(), m.ServerID.ValueInt64(), m.SiteID.ValueInt64())
+	return siteWritePath(m.Organization, m.ServerID, m.SiteID) + "/deployments/push-to-deploy"
 }
 
 func (r *sitePushToDeployResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -98,22 +89,55 @@ func (r *sitePushToDeployResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 
-	if _, err := r.client.Write(ctx, "POST", r.path(&plan), nil, nil); err != nil {
+	enabled, err := r.enabled(ctx, &plan)
+	if err == nil && !enabled {
+		_, err = r.client.Write(ctx, "POST", r.path(&plan), nil, nil)
+		if err == nil {
+			err = r.wait(ctx, &plan, true)
+		}
+	}
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to enable push-to-deploy", err.Error())
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// Read is a no-op: the Forge API exposes no GET for push-to-deploy, so there is
-// no way to verify the toggle remotely. State is preserved as-is.
+func (r *sitePushToDeployResource) enabled(ctx context.Context, m *sitePushToDeployResourceModel) (bool, error) {
+	a, _, _, err := readSite(ctx, r.client, m.Organization, m.ServerID, m.SiteID, false)
+	if err != nil {
+		return false, err
+	}
+	if a.QuickDeploy == nil {
+		return false, fmt.Errorf("missing quick_deploy attribute in Forge site response")
+	}
+	return *a.QuickDeploy, nil
+}
+
+func (r *sitePushToDeployResource) wait(ctx context.Context, m *sitePushToDeployResourceModel, value bool) error {
+	return r.client.WaitFor(ctx, func() (bool, error) {
+		enabled, err := r.enabled(ctx, m)
+		if !value && client.NotFound(err) {
+			return true, nil
+		}
+		return enabled == value, err
+	})
+}
+
 func (r *sitePushToDeployResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state sitePushToDeployResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	enabled, err := r.enabled(ctx, &state)
+	if client.NotFound(err) || err == nil && !enabled {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to read push-to-deploy", err.Error())
+	}
 }
 
 // Update can never run: every attribute is RequiresReplace, so a change forces
@@ -133,25 +157,19 @@ func (r *sitePushToDeployResource) Delete(ctx context.Context, req resource.Dele
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Delete(ctx, r.path(&state)); err != nil && !client.NotFound(err) {
+	err := r.client.Delete(ctx, r.path(&state))
+	if client.NotFound(err) {
+		return
+	}
+	if err == nil {
+		err = r.wait(ctx, &state, false)
+	}
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to disable push-to-deploy", err.Error())
 	}
 }
 
 // ImportState accepts "organization/server_id/site_id".
 func (r *sitePushToDeployResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/site_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	siteID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and site_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("site_id"), siteID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "site_id")
 }

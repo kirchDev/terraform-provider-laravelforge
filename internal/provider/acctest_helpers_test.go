@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,19 +69,20 @@ type mockForge struct {
 func newMockForge(t *testing.T, opts mockOpts) *mockForge {
 	t.Helper()
 	m := &mockForge{store: map[string]map[string]any{}, opts: opts}
-	srv := httptest.NewServer(m)
+	m.url = serveForgeMock(t, m)
+	return m
+}
+
+// serveForgeMock also accepts strict handlers for paths where request and
+// response fields differ or where Forge completes a write asynchronously.
+func serveForgeMock(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	m.url = srv.URL
 
 	// Point the provider at the mock.
-	t.Setenv("FORGE_ENDPOINT", m.url)
+	t.Setenv("FORGE_ENDPOINT", srv.URL)
 	t.Setenv("FORGE_TOKEN", "test")
-
-	// The harness reattaches the provider under the address tofu resolves a bare
-	// "laravelforge" to (registry.opentofu.org/hashicorp/...); the framework
-	// otherwise defaults to registry.terraform.io/-/..., which tofu rejects.
-	t.Setenv("TF_ACC_PROVIDER_HOST", "registry.opentofu.org")
-	t.Setenv("TF_ACC_PROVIDER_NAMESPACE", "hashicorp")
 
 	// Let `TF_ACC=1 go test` find a TF binary without the caller exporting a
 	// path: prefer an explicit one, else fall back to tofu on PATH.
@@ -89,7 +91,19 @@ func newMockForge(t *testing.T, opts mockOpts) *mockForge {
 			t.Setenv("TF_ACC_TERRAFORM_PATH", tofu)
 		}
 	}
-	return m
+	// Respect an explicitly configured provider address. The two CLIs resolve
+	// the same unqualified provider name against different default registries.
+	if os.Getenv("TF_ACC_PROVIDER_HOST") == "" {
+		host := "registry.terraform.io"
+		if strings.HasPrefix(filepath.Base(os.Getenv("TF_ACC_TERRAFORM_PATH")), "tofu") {
+			host = "registry.opentofu.org"
+		}
+		t.Setenv("TF_ACC_PROVIDER_HOST", host)
+	}
+	if os.Getenv("TF_ACC_PROVIDER_NAMESPACE") == "" {
+		t.Setenv("TF_ACC_PROVIDER_NAMESPACE", "hashicorp")
+	}
+	return srv.URL
 }
 
 func (m *mockForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -123,6 +137,14 @@ func (m *mockForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONAPI(w, http.StatusCreated, id, m.opts.typeName, m.readAttrs(attrs))
 
 	case http.MethodGet:
+		if m.opts.typeName == "sites" && last == "sites" && r.URL.Query().Get("include") == "server,tags" {
+			sites := make([]map[string]any, 0, len(m.store))
+			for id := range m.store {
+				sites = append(sites, map[string]any{"id": id, "type": "sites"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": sites})
+			return
+		}
 		attrs, ok := m.store[last]
 		if !ok || lastNotNumeric != nil {
 			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)

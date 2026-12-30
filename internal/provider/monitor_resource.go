@@ -3,8 +3,9 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
+	"net/mail"
+	"net/url"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -19,9 +20,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = (*monitorResource)(nil)
-	_ resource.ResourceWithConfigure   = (*monitorResource)(nil)
-	_ resource.ResourceWithImportState = (*monitorResource)(nil)
+	_ resource.Resource                   = (*monitorResource)(nil)
+	_ resource.ResourceWithConfigure      = (*monitorResource)(nil)
+	_ resource.ResourceWithImportState    = (*monitorResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*monitorResource)(nil)
 )
 
 // NewMonitorResource returns a new laravelforge_monitor resource.
@@ -55,14 +57,16 @@ func (r *monitorResource) Metadata(_ context.Context, req resource.MetadataReque
 
 func (r *monitorResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a server monitor on a Laravel Forge server. Forge monitors cannot be edited in place, so every configurable attribute forces replacement. Requires the Business plan.",
+		MarkdownDescription: "Manages a Forge server monitor on the Business plan. Changes replace the monitor. Import as `organization/server_id/monitor_id`.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server the monitor belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -83,7 +87,7 @@ func (r *monitorResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"threshold": schema.Float64Attribute{
-				MarkdownDescription: "Percentage threshold to alert on once breached. Cannot be changed in place.",
+				MarkdownDescription: "Numeric alert threshold for the selected metric.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Float64{float64planmodifier.RequiresReplace()},
 			},
@@ -93,7 +97,7 @@ func (r *monitorResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"minutes": schema.Int64Attribute{
-				MarkdownDescription: "Frequency in minutes to evaluate the monitor. Cannot be changed in place.",
+				MarkdownDescription: "Evaluation interval from 1 to 60 minutes.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace(), int64planmodifier.UseStateForUnknown()},
@@ -104,6 +108,28 @@ func (r *monitorResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			"created_at":       schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at":       schema.StringAttribute{MarkdownDescription: "Last update timestamp.", Computed: true},
 		},
+	}
+}
+
+func (r *monitorResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config monitorResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !config.Type.IsUnknown() && !slices.Contains([]string{"cpu_load", "disk", "free_memory", "used_memory"}, config.Type.ValueString()) {
+		resp.Diagnostics.AddAttributeError(path.Root("type"), "Invalid monitor type", "Choose cpu_load, disk, free_memory or used_memory.")
+	}
+	if !config.Operator.IsUnknown() && config.Operator.ValueString() != "lte" && config.Operator.ValueString() != "gte" {
+		resp.Diagnostics.AddAttributeError(path.Root("operator"), "Invalid monitor operator", "Choose gte or lte.")
+	}
+	if !config.Minutes.IsNull() && !config.Minutes.IsUnknown() && (config.Minutes.ValueInt64() < 1 || config.Minutes.ValueInt64() > 60) {
+		resp.Diagnostics.AddAttributeError(path.Root("minutes"), "Invalid monitor interval", "Use an interval of 1 to 60 minutes.")
+	}
+	if !config.Notify.IsUnknown() {
+		if address, err := mail.ParseAddress(config.Notify.ValueString()); err != nil || address.Address != config.Notify.ValueString() {
+			resp.Diagnostics.AddAttributeError(path.Root("notify"), "Invalid monitor recipient", "Provide a single email address.")
+		}
 	}
 }
 
@@ -120,7 +146,7 @@ func (r *monitorResource) Configure(_ context.Context, req resource.ConfigureReq
 }
 
 func (r *monitorResource) basePath(m *monitorResourceModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/monitors", m.Organization.ValueString(), m.ServerID.ValueInt64())
+	return fmt.Sprintf("/api/orgs/%s/servers/%d/monitors", url.PathEscape(m.Organization.ValueString()), m.ServerID.ValueInt64())
 }
 
 func (r *monitorResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -145,14 +171,18 @@ func (r *monitorResource) Create(ctx context.Context, req resource.CreateRequest
 		resp.Diagnostics.AddError("Unable to create Forge monitor", err.Error())
 		return
 	}
-	id, err := strconv.ParseInt(idStr, 10, 64)
-	if err != nil {
-		resp.Diagnostics.AddError("Unexpected monitor ID", fmt.Sprintf("Forge returned a non-numeric monitor ID %q: %s", idStr, err))
+	id, err := orgNumericID(idStr)
+	if err != nil || id <= 0 {
+		resp.Diagnostics.AddError("Unexpected monitor ID", "Forge did not return a positive integer ID. Check Forge before retrying.")
 		return
 	}
 	plan.ID = types.Int64Value(id)
 
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := waitForServerItem(ctx, r.client, &plan.Status, func() error { return r.readInto(ctx, &plan) }); err != nil {
+		if retainAcceptedCreate(ctx, req, resp, plan.ID, plan.Status, err, "") {
+			return
+		}
+		preserveServerItem(ctx, resp, plan.Organization, plan.ServerID, plan.ID)
 		resp.Diagnostics.AddError("Unable to read monitor after create", err.Error())
 		return
 	}
@@ -166,7 +196,11 @@ func (r *monitorResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	if err := r.readInto(ctx, &state); err != nil {
+	err := r.readInto(ctx, &state)
+	if retainCheckedRead(ctx, req, resp, state.Type.ValueString() != "" && state.Operator.ValueString() != "" && state.Notify.ValueString() != "", state.Status, err) {
+		return
+	}
+	if err != nil {
 		if client.NotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -200,27 +234,14 @@ func (r *monitorResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(&state), state.ID.ValueInt64())
-	if err := r.client.Delete(ctx, itemPath); err != nil && !client.NotFound(err) {
+	if err := r.client.DeleteAndWait(ctx, itemPath); err != nil {
 		resp.Diagnostics.AddError("Unable to delete Forge monitor", err.Error())
 	}
 }
 
 // ImportState accepts "organization/server_id/monitor_id".
 func (r *monitorResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id/monitor_id\".")
-		return
-	}
-	serverID, err1 := strconv.ParseInt(parts[1], 10, 64)
-	monitorID, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id and monitor_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), monitorID)...)
+	importOrgIDs(ctx, req, resp, "server_id", "id")
 }
 
 // readInto GETs the monitor identified by m and fills computed/optional fields.
@@ -228,7 +249,7 @@ func (r *monitorResource) ImportState(ctx context.Context, req resource.ImportSt
 func (r *monitorResource) readInto(ctx context.Context, m *monitorResourceModel) error {
 	itemPath := fmt.Sprintf("%s/%d", r.basePath(m), m.ID.ValueInt64())
 	var a monitorAttributes
-	if _, err := r.client.Get(ctx, itemPath, &a); err != nil {
+	if err := readNumericItem(ctx, r.client, itemPath, m.ID, &a, "monitors"); err != nil {
 		return err
 	}
 	m.Type = types.StringValue(a.Type)

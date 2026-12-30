@@ -3,40 +3,190 @@
 page_title: "laravelforge_server Resource - laravelforge"
 subcategory: ""
 description: |-
-  Manages a Laravel Forge server within an organization. Provider-specific provisioning blocks (hetzner, aws, …) and tags are not modelled in this pass.
+  Manages a Laravel Forge server. Set ubuntu_version and the matching provider object for new servers. Forge can take more than ten minutes https://laravel.com/forge/docs/servers/laravel-vps to provision external servers. The provider waits up to 30 minutes. Import with organization/id.
+  Interrupted creation. After a valid server ID, a timeout, transport failure or GET returning 408, 429 or 5xx retains the ID with a warning. A denied, malformed or conflicting read before the first matching is_ready = true response can leave the address unbound, even after earlier provisioning reads. Check the original server in Forge and import it if missing from state before retrying. A new apply could order another server.
+  Settings. After a ready read, an unsuccessful or unconfirmed settings PUT keeps the ID and reports the affected fields. Until refresh confirms readiness and settings, configured values are provisional. Run a fresh plan with refresh enabled. Review any IP or timezone changes before creating dependent resources. When Forge returns null for the Ubuntu version, credential ID, PHP version or database type, the resource keeps the last known creation setting.
+  Removal. A temporary 404 retains the binding of a provisioning server, including after import. For a stalled server, verify the organization and ID, then review a delete-only plan. The provider checks the original server again before deleting it. Avoid -replace and taint while confirmation is pending. A tainted instance can be replaced without that protection. Deletion can destroy the underlying server and its data.
+  Keeping the machine. On supported cloud servers, set preserve_at_provider = true when creating the server. You cannot enable this option while confirmation of an interrupted creation is pending. If the machine must survive, do not apply a destroy plan unless you have verified true in the saved state for this exact server. Use Forge directly only if it explicitly offers removal while retaining the machine. Verify the removal in Forge and the retained machine at the cloud provider before clearing the state binding. The option is unavailable for custom servers and Laravel VPS.
 ---
 
 # laravelforge_server (Resource)
 
-Manages a Laravel Forge server within an organization. Provider-specific provisioning blocks (hetzner, aws, …) and tags are not modelled in this pass.
+Manages a Laravel Forge server. Set `ubuntu_version` and the matching provider object for new servers. Forge can take [more than ten minutes](https://laravel.com/forge/docs/servers/laravel-vps) to provision external servers. The provider waits up to 30 minutes. Import with `organization/id`.
 
+**Interrupted creation.** After a valid server ID, a timeout, transport failure or GET returning 408, 429 or 5xx retains the ID with a warning. A denied, malformed or conflicting read before the first matching `is_ready = true` response can leave the address unbound, even after earlier provisioning reads. Check the original server in Forge and import it if missing from state before retrying. A new apply could order another server.
 
+**Settings.** After a ready read, an unsuccessful or unconfirmed settings PUT keeps the ID and reports the affected fields. Until refresh confirms readiness and settings, configured values are provisional. Run a fresh plan with refresh enabled. Review any IP or timezone changes before creating dependent resources. When Forge returns null for the Ubuntu version, credential ID, PHP version or database type, the resource keeps the last known creation setting.
+
+**Removal.** A temporary 404 retains the binding of a provisioning server, including after import. For a stalled server, verify the organization and ID, then review a delete-only plan. The provider checks the original server again before deleting it. Avoid `-replace` and `taint` while confirmation is pending. A tainted instance can be replaced without that protection. Deletion can destroy the underlying server and its data.
+
+**Keeping the machine.** On supported cloud servers, set `preserve_at_provider = true` when creating the server. You cannot enable this option while confirmation of an interrupted creation is pending. If the machine must survive, **do not apply a destroy plan** unless you have verified `true` in the saved state for this exact server. Use Forge directly only if it explicitly offers removal while retaining the machine. Verify the removal in Forge and the retained machine at the cloud provider before clearing the state binding. The option is unavailable for custom servers and Laravel VPS.
+
+## Example Usage
+
+```terraform
+resource "laravelforge_server" "example" {
+  organization              = "example"
+  name                      = "app-1"
+  cloud_provider            = "custom"
+  type                      = "web"
+  ubuntu_version            = "24.04"
+  custom                    = { ip_address = "192.0.2.10", ssh_port = 22 }
+  add_key_to_source_control = false
+}
+```
 
 <!-- schema generated by tfplugindocs -->
 ## Schema
 
 ### Required
 
-- `cloud_provider` (String) Underlying server provider (Forge API `provider`; renamed because `provider` is reserved in HCL). Create-only.
+- `cloud_provider` (String) Underlying server provider (the Forge API field `provider`). Create-only.
 - `name` (String) Server name (max 30 characters). Updatable.
 - `organization` (String) Organization slug.
-- `type` (String) Server type (e.g. `app`, `web`, `database`). Create-only.
+- `type` (String) Server type. Choose app, web, loadbalancer, database, cache, worker, meilisearch or openclaw. Changing the type replaces the server.
 
 ### Optional
 
+- `add_key_to_source_control` (Boolean) Allow Forge to add a server key to source control during creation. Defaults to false in this provider.
+- `akamai` (Attributes) Provisioning options for the akamai provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--akamai))
+- `aws` (Attributes) Provisioning options for the aws provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--aws))
 - `credential_id` (Number) ID of the provider credential to provision with. Create-only.
-- `database_type` (String) Database engine key (e.g. `postgres15`). Create-only.
+- `custom` (Attributes) Provisioning options for the custom provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--custom))
+- `database` (String) Initial database name. Forge does not return this creation setting.
+- `database_type` (String) Engine key. New servers accept mysql84, mysql9, mariadb1011, mariadb114 and postgres14 through postgres18.
+- `hetzner` (Attributes) Provisioning options for the hetzner provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--hetzner))
 - `ip_address` (String) Public IP address. Updatable.
-- `php_version` (String) PHP version key (e.g. `php82`). Create-only.
+- `laravel` (Attributes) Provisioning options for the laravel provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--laravel))
+- `ocean2` (Attributes) Provisioning options for the ocean2 provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--ocean2))
+- `php_version` (String) PHP version key, such as php85 or php86. Used at creation.
+- `preserve_at_provider` (Boolean) Requests removal from Forge while retaining the machine at a supported cloud provider. Set to `true` on creation. You cannot change this option while confirmation of an interrupted creation is pending. If you need the machine, do not apply a destroy plan unless you have verified `true` in saved state. Unavailable for custom servers and Laravel VPS.
 - `private_ip_address` (String) Private IP address. Updatable.
+- `recipe_id` (Number) Recipe to run during provisioning. The first value after import establishes a local baseline.
+- `tags` (Set of String) Server tag names. An explicit empty set clears all tags. Omit to leave them unmanaged.
+- `team_id` (Number) Team to assign at creation. The first value after import establishes a local baseline.
 - `timezone` (String) Server timezone. Updatable.
-- `ubuntu_version` (String) Ubuntu version (e.g. `22.04`, `24.04`). Create-only.
+- `ubuntu_version` (String) Required for creation or replacement. Choose `24.04` or `26.04`. Older servers can retain their existing version.
+- `vultr` (Attributes) Provisioning options for the vultr provider. Required when creating a server with this provider. Forge omits these options on import. (see [below for nested schema](#nestedatt--vultr))
 
 ### Read-Only
 
+- `connection_status` (String) Connection status.
 - `created_at` (String) Creation timestamp.
+- `db_status` (String) Database installation status.
 - `id` (Number) Numeric ID of the server.
+- `identifier` (String) Cloud provider identifier.
 - `is_ready` (Boolean) Whether the server has finished provisioning.
+- `local_public_key` (String) Local public SSH key.
+- `opcache_status` (String) OPcache status.
+- `php_cli_version` (String) Active CLI PHP version.
+- `redis_status` (String) Redis installation status.
 - `region` (String) Region the server runs in.
+- `revoked` (Boolean) Whether Forge access has been revoked.
 - `size` (String) Server size / plan.
 - `slug` (String) Server slug.
+- `ssh_port` (Number) SSH port.
+- `updated_at` (String) Last update timestamp.
+
+<a id="nestedatt--akamai"></a>
+### Nested Schema for `akamai`
+
+Required:
+
+- `region_id` (String) Region identifier from the cloud provider.
+- `size_id` (String) Server size identifier from the cloud provider.
+
+
+<a id="nestedatt--aws"></a>
+### Nested Schema for `aws`
+
+Required:
+
+- `region_id` (String) Region identifier from the cloud provider.
+- `size_id` (String) Server size identifier from the cloud provider.
+
+Optional:
+
+- `disk_size` (Number) Disk size from 20 through 2000.
+- `subnet_uuid` (String) AWS subnet UUID.
+- `vpc_uuid` (String) Private network UUID.
+
+
+<a id="nestedatt--custom"></a>
+### Nested Schema for `custom`
+
+Required:
+
+- `ip_address` (String) Public IP address used for provisioning.
+- `ssh_port` (Number) SSH port for the custom server.
+
+Optional:
+
+- `behind_nat` (Boolean) Whether the server is behind a NAT gateway.
+- `nat_ssh_port` (Number) External SSH port at the NAT gateway.
+- `private_ip_address` (String) Private IP address.
+
+
+<a id="nestedatt--hetzner"></a>
+### Nested Schema for `hetzner`
+
+Required:
+
+- `network_id` (Number) Numeric ID of the required Hetzner private network.
+- `region_id` (String) Region identifier from the cloud provider.
+- `size_id` (String) Server size identifier from the cloud provider.
+
+Optional:
+
+- `enable_daily_backups` (Boolean) Enable daily backups with Hetzner.
+- `enable_weekly_backups` (Boolean) Enable weekly backups with the cloud provider.
+
+
+<a id="nestedatt--laravel"></a>
+### Nested Schema for `laravel`
+
+Required:
+
+- `region_id` (String) Region identifier from the cloud provider.
+- `size_id` (String) Server size identifier from the cloud provider.
+
+Optional:
+
+- `vpc_uuid` (String) Private network UUID.
+
+
+<a id="nestedatt--ocean2"></a>
+### Nested Schema for `ocean2`
+
+Required:
+
+- `region_id` (String) Region identifier from the cloud provider.
+- `size_id` (String) Server size identifier from the cloud provider.
+
+Optional:
+
+- `enable_weekly_backups` (Boolean) Enable weekly backups with the cloud provider.
+- `vpc_uuid` (String) Private network UUID.
+
+
+<a id="nestedatt--vultr"></a>
+### Nested Schema for `vultr`
+
+Required:
+
+- `region_id` (String) Region identifier from the cloud provider.
+- `size_id` (String) Server size identifier from the cloud provider.
+
+Optional:
+
+- `network_id` (String) Vultr private network UUID.
+
+## Import
+
+Import is supported using the following syntax:
+
+The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
+
+```shell
+terraform import laravelforge_server.example 'example/100'
+```

@@ -51,13 +51,11 @@ resource "laravelforge_site" "test" {
 				Config: cfg("php84"),
 				Check:  resource.TestCheckResourceAttr(rn, "php_version", "php84"),
 			},
-			{ // import: org/server_id/site_id. `type` isn't returned by the read
-				// path, so it can't round-trip and is verify-ignored.
-				ResourceName:            rn,
-				ImportState:             true,
-				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"type"},
-				ImportStateIdFunc:       importIDFunc(rn, "organization", "server_id", "id"),
+			{ // The site type now round-trips through the org-level read.
+				ResourceName:      rn,
+				ImportState:       true,
+				ImportStateVerify: true,
+				ImportStateIdFunc: importIDFunc(rn, "organization", "server_id", "id"),
 			},
 		},
 	})

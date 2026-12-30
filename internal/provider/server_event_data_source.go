@@ -26,8 +26,7 @@ type serverEventDataSource struct {
 }
 
 // serverEventAttributes mirrors the JSON:API "attributes" of an event resource
-// (EventResource). Object/array attributes (relationships.initiator, links) are
-// skipped this pass.
+// (EventResource). Read initiator and site IDs from JSON:API relationships.
 type serverEventAttributes struct {
 	Description string  `json:"description"`
 	RanAs       *string `json:"ran_as"`
@@ -36,6 +35,8 @@ type serverEventAttributes struct {
 }
 
 type serverEventDataSourceModel struct {
+	InitiatorID  types.String `tfsdk:"initiator_id"`
+	SiteID       types.String `tfsdk:"site_id"`
 	Organization types.String `tfsdk:"organization"`
 	ServerID     types.Int64  `tfsdk:"server_id"`
 	ID           types.String `tfsdk:"id"`
@@ -49,19 +50,22 @@ func (d *serverEventDataSource) Metadata(_ context.Context, req datasource.Metad
 	resp.TypeName = req.ProviderTypeName + "_server_event"
 }
 
-func (d *serverEventDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *serverEventDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single Laravel Forge server provisioning/operation event by ID on a server.",
 		Attributes: map[string]schema.Attribute{
-			"organization": schema.StringAttribute{MarkdownDescription: "Organization slug.", Required: true},
-			"server_id":    schema.Int64Attribute{MarkdownDescription: "Numeric ID of the server that the event belongs to.", Required: true},
-			"id":           schema.StringAttribute{MarkdownDescription: "ID of the event.", Required: true},
+			"initiator_id": schema.StringAttribute{Computed: true, MarkdownDescription: "Initiating user ID, when present."},
+			"site_id":      schema.StringAttribute{Computed: true, MarkdownDescription: "Related site ID, when present."},
+			"organization": schema.StringAttribute{Validators: segmentValidators(), MarkdownDescription: "Organization slug.", Required: true},
+			"server_id":    schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the server that the event belongs to.", Required: true},
+			"id":           schema.StringAttribute{Validators: numericStringIDValidators(), MarkdownDescription: "ID of the event.", Required: true},
 			"description":  schema.StringAttribute{MarkdownDescription: "Description of the event.", Computed: true},
 			"ran_as":       schema.StringAttribute{MarkdownDescription: "Server user that the event was run as.", Computed: true},
 			"created_at":   schema.StringAttribute{MarkdownDescription: "Creation timestamp.", Computed: true},
 			"updated_at":   schema.StringAttribute{MarkdownDescription: "Last-updated timestamp.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *serverEventDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -83,9 +87,38 @@ func (d *serverEventDataSource) Read(ctx context.Context, req datasource.ReadReq
 		return
 	}
 
-	path := fmt.Sprintf("/api/orgs/%s/servers/%d/events/%s", data.Organization.ValueString(), data.ServerID.ValueInt64(), data.ID.ValueString())
+	id, err := orgNumericID(data.ID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid event ID", err.Error())
+		return
+	}
+	path := fmt.Sprintf("%s/events/%d", serverPath(data.Organization, data.ServerID), id)
 	var a serverEventAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	item, err := d.client.GetResource(ctx, path)
+	if err == nil {
+		if got, e := orgNumericID(item.ID); e != nil || got != id {
+			err = fmt.Errorf("unexpected event ID in Forge response")
+		}
+	}
+	if err == nil {
+		err = verifyRelationshipID(item, "server", data.ServerID)
+	}
+	if err == nil && (!hasLinkage(item, "initiator") || !hasLinkage(item, "site")) {
+		item, err = withRelationships(ctx, d.client, serverPath(data.Organization, data.ServerID)+"/events?include=initiator,site", item, "initiator", "site", "server")
+		if err == nil {
+			err = verifyRelationshipID(item, "server", data.ServerID)
+		}
+	}
+	if err == nil {
+		err = item.Decode(&a)
+	}
+	if err == nil {
+		data.InitiatorID, err = relatedID(item, "initiator")
+	}
+	if err == nil {
+		data.SiteID, err = relatedID(item, "site")
+	}
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge server event", err.Error())
 		return
 	}

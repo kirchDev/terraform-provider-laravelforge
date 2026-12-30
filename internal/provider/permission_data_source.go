@@ -40,14 +40,15 @@ func (d *permissionDataSource) Metadata(_ context.Context, req datasource.Metada
 	resp.TypeName = req.ProviderTypeName + "_permission"
 }
 
-func (d *permissionDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *permissionDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Fetches a single assignable permission from the global Laravel Forge permissions catalog by ID.",
 		Attributes: map[string]schema.Attribute{
-			"id":   schema.Int64Attribute{MarkdownDescription: "Numeric ID of the permission.", Required: true},
-			"name": schema.StringAttribute{MarkdownDescription: "Permission name.", Computed: true},
+			"id":   schema.Int64Attribute{Validators: positiveIDValidators(), MarkdownDescription: "Numeric ID of the permission.", Required: true},
+			"name": schema.StringAttribute{MarkdownDescription: "Permission name, suitable for `laravelforge_org_role.permissions`.", Computed: true},
 		},
 	}
+	describeDataSourceAccess(ctx, d, resp)
 }
 
 func (d *permissionDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -72,7 +73,7 @@ func (d *permissionDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	// Permissions are a global catalog, not org-scoped.
 	path := fmt.Sprintf("/api/permissions/%d", data.ID.ValueInt64())
 	var a permissionAttributes
-	if _, err := d.client.Get(ctx, path, &a); err != nil {
+	if err := readNumericItem(ctx, d.client, path, data.ID, &a); err != nil {
 		resp.Diagnostics.AddError("Unable to read Forge permission", err.Error())
 		return
 	}

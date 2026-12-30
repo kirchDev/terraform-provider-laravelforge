@@ -3,10 +3,8 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
+	"net/url"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -42,7 +40,7 @@ type serverPHPOpcacheResource struct {
 // serverPHPOpcacheAttributes mirrors the JSON:API "attributes" of the
 // PhpOpcacheResource (read shape).
 type serverPHPOpcacheAttributes struct {
-	OpcacheEnabled bool `json:"opcache_enabled"`
+	OpcacheEnabled *bool `json:"opcache_enabled"`
 }
 
 type serverPHPOpcacheModel struct {
@@ -57,14 +55,16 @@ func (r *serverPHPOpcacheResource) Metadata(_ context.Context, req resource.Meta
 
 func (r *serverPHPOpcacheResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Enables PHP OPcache on a Laravel Forge server. This is a singleton toggle: creating the resource enables OPcache, destroying it disables OPcache. There is no in-place update.",
+		MarkdownDescription: "Enables PHP OPcache on a Laravel Forge server. Destroying the resource disables OPcache. Import enabled OPcache with `organization/server_id`. Do not manage it through PHP settings at the same time.",
 		Attributes: map[string]schema.Attribute{
 			"organization": schema.StringAttribute{
+				Validators:          segmentValidators(),
 				MarkdownDescription: "Organization slug.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"server_id": schema.Int64Attribute{
+				Validators:          positiveIDValidators(),
 				MarkdownDescription: "ID of the server to enable PHP OPcache on.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
@@ -90,7 +90,7 @@ func (r *serverPHPOpcacheResource) Configure(_ context.Context, req resource.Con
 }
 
 func (r *serverPHPOpcacheResource) path(m *serverPHPOpcacheModel) string {
-	return fmt.Sprintf("/api/orgs/%s/servers/%d/php/opcache", m.Organization.ValueString(), m.ServerID.ValueInt64())
+	return fmt.Sprintf("/api/orgs/%s/servers/%d/php/opcache", url.PathEscape(m.Organization.ValueString()), m.ServerID.ValueInt64())
 }
 
 func (r *serverPHPOpcacheResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -106,7 +106,10 @@ func (r *serverPHPOpcacheResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 
-	if err := r.readInto(ctx, &plan); err != nil {
+	if err := r.client.WaitFor(ctx, func() (bool, error) {
+		err := r.readInto(ctx, &plan)
+		return plan.OpcacheEnabled.ValueBool(), err
+	}); err != nil {
 		resp.Diagnostics.AddError("Unable to read PHP OPcache after enable", err.Error())
 		return
 	}
@@ -126,6 +129,10 @@ func (r *serverPHPOpcacheResource) Read(ctx context.Context, req resource.ReadRe
 			return
 		}
 		resp.Diagnostics.AddError("Unable to read Forge PHP OPcache", err.Error())
+		return
+	}
+	if !state.OpcacheEnabled.ValueBool() {
+		resp.State.RemoveResource(ctx)
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -152,34 +159,44 @@ func (r *serverPHPOpcacheResource) Delete(ctx context.Context, req resource.Dele
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Delete(ctx, r.path(&state)); err != nil && !client.NotFound(err) {
-		resp.Diagnostics.AddError("Unable to disable Forge PHP OPcache", err.Error())
+	if err := r.client.Delete(ctx, r.path(&state)); err != nil {
+		if !client.NotFound(err) {
+			resp.Diagnostics.AddError("Unable to disable Forge PHP OPcache", err.Error())
+		}
+		return
+	}
+	// The status endpoint remains readable after OPcache is disabled.
+	if err := r.client.WaitFor(ctx, func() (bool, error) {
+		enabled, err := readServerPHPOpcache(ctx, r.client, r.path(&state))
+		if client.NotFound(err) {
+			return true, nil
+		}
+		return !enabled.ValueBool(), err
+	}); err != nil {
+		resp.Diagnostics.AddError("Unable to confirm PHP OPcache was disabled", err.Error())
 	}
 }
 
 // ImportState accepts "organization/server_id".
 func (r *serverPHPOpcacheResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	parts := strings.Split(req.ID, "/")
-	if len(parts) != 2 {
-		resp.Diagnostics.AddError("Invalid import ID", "Expected \"organization/server_id\".")
-		return
-	}
-	serverID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid import ID", "server_id must be numeric.")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization"), parts[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("server_id"), serverID)...)
+	importOrgIDs(ctx, req, resp, "server_id")
 }
 
 // readInto GETs the OPcache status for the server identified by m and fills the
 // computed attribute.
 func (r *serverPHPOpcacheResource) readInto(ctx context.Context, m *serverPHPOpcacheModel) error {
+	var err error
+	m.OpcacheEnabled, err = readServerPHPOpcache(ctx, r.client, r.path(m))
+	return err
+}
+
+func readServerPHPOpcache(ctx context.Context, c *client.Client, endpoint string) (types.Bool, error) {
 	var a serverPHPOpcacheAttributes
-	if _, err := r.client.Get(ctx, r.path(m), &a); err != nil {
-		return err
+	if _, err := c.Get(ctx, endpoint, &a); err != nil {
+		return types.BoolNull(), err
 	}
-	m.OpcacheEnabled = types.BoolValue(a.OpcacheEnabled)
-	return nil
+	if a.OpcacheEnabled == nil {
+		return types.BoolNull(), fmt.Errorf("missing PHP OPcache status in the Forge response")
+	}
+	return types.BoolValue(*a.OpcacheEnabled), nil
 }
